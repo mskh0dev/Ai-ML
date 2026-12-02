@@ -5,7 +5,7 @@ A complete, dependency-light pretraining stack for one **RTX 3050 (4 GB)**:
 | file | what it is |
 |---|---|
 | `prepare_data.py` | text / JSONL / chat traces (pandas, `hf://` or local) → BPE tokenizer + packed `uint16` token bins |
-| `model.py` | modern decoder-only transformer (RMSNorm, RoPE, GQA, QK-norm, SwiGLU, tied embeddings) + **Muon** optimizer |
+| `model.py` | modern decoder-only transformer (RMSNorm, RoPE, GQA, QK-norm, SwiGLU, tied embeddings) + the speedrun residual tricks + **Muon** optimizer |
 | `train.py` | the training loop: bf16/fp16 autocast, cosine schedule, grad accumulation, val loss + bits/byte, checkpoint/resume |
 | `sample.py` | generate text from a checkpoint |
 | `posttrain.py` | SFT + DPO — the Constitutional-AI second half of the recipe |
@@ -63,7 +63,7 @@ Each of these is worth real loss at fixed compute, and all are on by default:
 
 | choice | why |
 |---|---|
-| **Muon** on hidden matrices, AdamW on embeddings/norms/head | orthogonalised updates reach a given loss in ~0.6–0.8× the steps of well-tuned AdamW at this size |
+| **Muon** on hidden matrices, AdamW on embeddings/norms/head | orthogonalised updates reach a given loss in ~0.6–0.8× the steps of well-tuned AdamW at this size (see below for where it comes from) |
 | **Cosine decay to 10%** + warmup | the single largest schedule win over constant LR; warmup prevents early divergence |
 | **Tune the LR before anything else** | the published AdamW baselines are under-tuned — fixing LR alone gives up to a 2× speedup |
 | **bf16 autocast** (fp16 + GradScaler fallback) | ~2× throughput on Ampere; bf16 needs no loss scaling |
@@ -75,6 +75,44 @@ Each of these is worth real loss at fixed compute, and all are on by default:
 | **Held-out val + BPB every N steps** | you cannot steer a run you aren't measuring honestly |
 
 Honest caveats: gradient accumulation is a VRAM compromise — small-batch papers find small batches are *more* robust, so 4×256 is not worse than 1×1024 here, just slower per step. And a 5–20M parameter model on a few MB of text will memorise; that is a dataset problem, not a recipe problem.
+
+### Which model the training method comes from
+
+**Muon** — *MomentUm Orthogonalized by Newton–Schulz* — is not an Anthropic or OpenAI recipe. It comes from **Keller Jordan's nanoGPT speedrun** (`github.com/KellerJordan/modded-nanogpt`), where every optimizer or architecture change had to beat the previous record on the same 8×H100, 124M-parameter budget; Muon is what kept winning. The paper is Jordan et al., *Muon: An optimizer for hidden layers in neural networks* (2024).
+
+It then left the leaderboard and became a frontier default:
+
+| model | how it uses Muon |
+|---|---|
+| **Kimi K2** (Moonshot, 2025; 1T total / 32B active, 15.5T tokens) | *MuonClip* — Muon plus per-head QK-clip to stop attention-logit blowup; "zero loss spikes" over the whole run |
+| **GLM-4.5 / GLM-5** (Zhipu, 355B / 744B) | Muon on all matrices except word embeddings, update-RMS rescaled; GLM-5 adds "Muon Split" (orthogonalise each MLA head separately) |
+| **DeepSeek-V4** (1.6T) | Muon for convergence speed and stability, AdamW on embeddings and output layer |
+| **Kimi K3**, Poolside LAGUNA, Trinity Large | Muon on matrix parameters |
+
+The reason it is in this repo rather than AdamW: at fixed compute it reaches the same loss in ~2/3 of the steps, its momentum buffer is half the size of AdamW's two moments (less VRAM on a 4 GB card), and it is *more* stable in the low-data regime — which is exactly the regime you are in. The one thing Kimi K2 had to add at 1T parameters (MuonClip) is unnecessary here because QK-norm already caps attention logits.
+
+---
+
+## Part 3.5 — The residual-stream tricks (on by default, `--no-tricks` to A/B)
+
+These are all from the same speedrun repo, in roughly the order they set records. They are scalars and gates on paths that already exist, so they cost almost nothing in FLOPs; the gains come from gradient flow and from giving the model cheap ways to move information past the residual bottleneck.
+
+| trick | what it does | where it's from |
+|---|---|---|
+| **per-sublayer residual scaling** | `x <- c*x + f(x)` per sublayer, `c` learned, initialised at `1.1**0.5` so each block multiplies the stream by 1.1 — later blocks contribute relatively less | "exponential decay of the residual stream" in the speedrun |
+| **U-Net skips** | first half of the blocks caches its output; the mirrored second-half block adds `sigmoid(gate)*saved`, gate init `sigmoid(-1.5) ≈ 0.18` | PR #125 (`@brendanh0gan`) |
+| **value embeddings** ("value residual") | a second token-embedding table added into `V` on every other layer, gated per layer by a sigmoid over the first 6 channels of the normed input *and* the embedding; adds parameters, not FLOPs | Zhou et al. 2024, *Value Residual Learning*; tuned in PR #218 |
+| **smear** (1-token lookback) | `x_t += smear_lambda * sigmoid(gate(x_t[:12])) * x_{t-1}`, so the previous token is visible without spending a head on it | PR #130 |
+| **XSA gate** (exclusive self-attention) | per-(layer, head) gate subtracting the self-aligned part of each attention output, `y <- y - g·<y,v̂>·v̂`, so attention only carries other-token information; zero-init | PR #264; Zhai 2025 |
+| **backout** | save the stream after ~2/3 of the blocks, subtract `backout_lambda * saved` before `lm_head`, so context and next-token prediction can use different views; zero-init here (a no-op at step 0) | Sebastian Müller, LessWrong write-ups |
+| **zero-init outputs** | `o_proj` and `down` start at zero: at step 0 the stream is pure embeddings and each sublayer writes in from zero | "initialization of projections to zero (muP-like)" |
+
+Two things worth knowing before you switch them on for real:
+
+- **A/B them at equal compute, not equal steps.** `python train.py --preset micro --data data --max-steps 2000` versus the same with `--no-tricks`, compare `val_bpb` in `out/log.csv`. At 15M parameters the tricks are worth a few hundredths of BPB, not a miracle; the speedrun measured them in *seconds of a 90-second run*, which is a very different regime from a multi-hour 4 GB run.
+- **Zero-init and small learning rates interact.** If a `--no-tricks` baseline and a tricks run share the same LR, the tricks run can look worse for the first few hundred steps and then win. Judge on the end of the curve, not the first eval.
+
+Batching, `--resume`, `sample.py` and `posttrain.py` all handle the choice automatically: a checkpoint records whether it was trained with the tricks, and loading it rebuilds exactly that architecture (older checkpoints load as the plain baseline).
 
 ---
 
@@ -243,3 +281,9 @@ What to expect: a 15M-parameter model trained for a few hours will produce synta
 - *Resolving Discrepancies in Compute-Optimal Scaling* (NeurIPS 2024) — cosine decay, β₂, warmup length
 - Berkeley CS294 *Introduction to Pre-Training* (Fall 2026) — loss only comparable with same tokenizer; BPB
 - PaLM (Chowdhery et al., 2022) — z-loss
+- Keller Jordan, *modded-nanogpt* (nanoGPT speedrun records) — Muon, residual lambdas, U-Net skips, value embeddings, smear, XSA, backout
+- Jordan et al., *Muon: An optimizer for hidden layers in neural networks* (2024) — Muon
+- *Kimi K2: Open Agentic Intelligence* (Moonshot, 2025) — MuonClip at 1T parameters
+- Zhipu, *GLM-4.5 / GLM-5* technical reports — Muon, Muon Split
+- Zhou et al., *Value Residual Learning for Efficient Attention* (2024) — value embeddings
+- Zhai, *Exclusive Self-Attention* (2025) — XSA

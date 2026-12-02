@@ -1,17 +1,48 @@
-"""A small, modern decoder-only transformer.
+"""A small, modern decoder-only transformer with the 2026 speedrun tricks.
 
-Every architectural choice here is the one that frontier labs converged on for
-pretraining in 2025-2026, because each one buys loss per unit of compute or
-training stability:
+Baseline: RMSNorm, RoPE, GQA, QK-norm, SwiGLU, tied embeddings, z-loss -- the
+architecture frontier labs converged on for pretraining in 2025-2026, because each
+one buys loss per unit of compute or training stability.
 
-  * RMSNorm, pre-norm                     -> cheaper than LayerNorm, more stable deep
-  * RoPE (rotary position embeddings)     -> no learned pos table, better length extrapolation
-  * GQA (grouped-query attention)         -> small KV cache, less attention compute
-  * QK-norm on q and k                    -> stops attention logit blowup, no loss spikes
-  * SwiGLU feed-forward                   -> ~0.5-1% lower loss at equal params vs GELU MLP
-  * no biases, tied embeddings            -> params that do work instead of params that don't
-  * z-loss regularizer on the softmax     -> keeps logits small, bf16/fp16-safe
-  * residual-scaled init                  -> 1/sqrt(2*n_layers) on the output projections
+The residual-stream tricks below are the ones that measurably lowered loss per
+unit of compute in Keller Jordan's nanoGPT speedrun
+(`github.com/KellerJordan/modded-nanogpt`), roughly in the order they landed
+there. Each is a *scalar or a gate* on an existing path, so it costs almost no
+FLOPs; the wins come from better gradient flow and from giving the model cheap
+ways to carry information past the residual bottleneck:
+
+  * per-sublayer residual scaling, "exponential decay of the residual stream":
+    x <- c * x + f(x) with c learned, 1.1**0.5 per sublayer. Every block adds
+    relatively less signal than the last, which keeps the stream from being
+    dominated by its first few blocks.
+  * U-Net skip connections (PR #125): the first half of the blocks writes its
+    output into a stack, the second half pulls one out and adds
+    sigmoid(gate) * saved. The gate is initialised at sigmoid(-1.5) ~ 0.18 so it
+    starts passive. This is the "hidden state residual connection" idea.
+  * value embeddings (Zhou et al. 2024, "Value Residual Learning", tuned by
+    PR #218) -- the "value residual": a token-embedding-like table added to V on
+    every other block, gated by a sigmoid over the first 6 channels of both the
+    normed input and the embedding. It costs one gather, not FLOPs, and it lets
+    the value path see the raw token instead of only the stream.
+  * smear, 1-token lookback (PR #130): x_t += smear_lambda * sigmoid(gate(x_t
+    [:12])) * x_{t-1}. Heads otherwise learn to attend to the previous token
+    through the expensive attention path; this is the same information for free.
+  * gated exclusive self-attention, XSA (PR #264, Zhai 2025): a per-(layer, head)
+    gate that removes the v-aligned (self) part of the attention output,
+    y <- y - g * <y, v_hat> * v_hat, so attention only passes along information
+    from *other* tokens. Zero-initialised: a strict superset of the baseline at
+    step 0.
+  * backout before the head (Sebastian Mueller, LessWrong "backout"): save the
+    stream after ~2/3 of the blocks and subtract backout_lambda * that before
+    lm_head, which lets context and next-token prediction use different views of
+    the stream. Zero-initialised here so it starts as a no-op.
+  * zero-init output projections (muP-like): o_proj and down start at zero, so at
+    step 0 the stream is pure embeddings and each sublayer writes in from zero.
+    (modded-nanogpt records "initialization of projections to zero".)
+
+Every trick is behind ModelConfig.tricks, so `python train.py --no-tricks` is
+the plain baseline for an A/B at the same compute. Checkpoints record the choice
+and sample.py restores it.
 
 It is deliberately plain PyTorch: no flash-attn build, no CUDA kernels, so it
 runs unmodified on a laptop GPU (RTX 3050, 4 GB) under Windows or Linux.
@@ -40,14 +71,21 @@ class ModelConfig:
     tie_embeddings: bool = True
     z_loss: float = 1e-4
 
+    # residual-stream tricks (see the module docstring for what each one is)
+    tricks: bool = True
+    resid_scale: float = 1.1        # cumulative per-layer growth; per-sublayer sqrt
+    skip_gate_init: float = -1.5    # sigmoid(-1.5) ~ 0.18, "starts passive"
+    ve_layers: str = "odd"          # "odd" = every other layer, "none"
+    ve_init_std: float = 0.01       # low-variance init for the value embeddings
+    zero_init_out: bool = True      # muP-like zero init of o_proj / down
+
     def __post_init__(self) -> None:
         if self.dim % self.n_heads != 0:
             raise ValueError("dim must be divisible by n_heads")
         if self.n_heads % self.n_kv_heads != 0:
             raise ValueError("n_heads must be divisible by n_kv_heads")
-        if not self.tie_embeddings:
-            # an untied head is almost never worth its parameters at this size
-            pass
+        if self.ve_layers not in ("odd", "none"):
+            raise ValueError(f"unknown ve_layers {self.ve_layers!r}")
 
 
 class RMSNorm(nn.Module):
@@ -91,6 +129,13 @@ def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
     return x[:, :, None].expand(b, h, n_rep, t, d).reshape(b, h * n_rep, t, d)
 
 
+def _value_embed_layers(n_layers: int, spec: str) -> tuple[int, ...]:
+    """Which blocks get a value embedding ("odd" = every other block)."""
+    if spec == "none":
+        return ()
+    return tuple(range(1, n_layers, 2))
+
+
 class CausalSelfAttention(nn.Module):
     def __init__(self, cfg: ModelConfig) -> None:
         super().__init__()
@@ -107,11 +152,24 @@ class CausalSelfAttention(nn.Module):
         self.q_norm = RMSNorm(self.head_dim)
         self.k_norm = RMSNorm(self.head_dim)
 
-    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        # gated exclusive self-attention: one gate per head, zero at step 0
+        self.xsa_gate = nn.Parameter(torch.zeros(cfg.n_heads)) if cfg.tricks else None
+
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
+                ve: torch.Tensor | None = None, ve_gate: torch.Tensor | None = None,
+                ) -> torch.Tensor:
         b, t, c = x.shape
         q = self.q_proj(x).view(b, t, self.n_heads, self.head_dim).transpose(1, 2)
         k = self.k_proj(x).view(b, t, self.n_kv_heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(x).view(b, t, self.n_kv_heads, self.head_dim).transpose(1, 2)
+
+        # value embeddings are added into V, gated by a cheap sigmoid gate whose
+        # input is the first 6 channels of the normed input and of the embedding
+        if ve is not None and ve_gate is not None:
+            # the embedding is (b, t, kv_dim); V is (b, kv_heads, t, head_dim)
+            ve_t = ve.view(b, t, self.n_kv_heads, self.head_dim).transpose(1, 2)
+            gate_t = ve_gate.unsqueeze(1)  # (b, t, 1) -> (b, 1, t, 1)
+            v = v + gate_t * ve_t
 
         q = apply_rope(self.q_norm(q), cos, sin)
         k = apply_rope(self.k_norm(k), cos, sin)
@@ -120,6 +178,13 @@ class CausalSelfAttention(nn.Module):
         v = repeat_kv(v, self.n_rep)
 
         y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+
+        # XSA: remove the component of each attention output that is aligned with
+        # that token's own value vector, so only other-token info flows through
+        if self.xsa_gate is not None:
+            v_hat = F.normalize(v, dim=-1, eps=1e-6)
+            y = y - self.xsa_gate.view(1, -1, 1, 1) * (y * v_hat).sum(-1, keepdim=True) * v_hat
+
         y = y.transpose(1, 2).reshape(b, t, c)
         return self.o_proj(y)
 
@@ -136,16 +201,33 @@ class SwiGLU(nn.Module):
 
 
 class Block(nn.Module):
-    def __init__(self, cfg: ModelConfig) -> None:
+    def __init__(self, cfg: ModelConfig, has_value_embed: bool = False) -> None:
         super().__init__()
         self.norm_1 = RMSNorm(cfg.dim)
         self.attn = CausalSelfAttention(cfg)
         self.norm_2 = RMSNorm(cfg.dim)
         self.mlp = SwiGLU(cfg.dim, cfg.ffn_hidden)
 
-    def forward(self, x, cos, sin):
-        x = x + self.attn(self.norm_1(x), cos, sin)
-        x = x + self.mlp(self.norm_2(x))
+        # per-layer gate for the value embedding, zero-init: at step 0 it reads
+        # as sigmoid(0) = 0.5, but the embedding itself is N(0, 0.01) so the
+        # change to V is a fraction of a percent
+        self.ve_gate = nn.Linear(12, 1, bias=False) if (cfg.tricks and has_value_embed) else None
+        if self.ve_gate is not None:
+            nn.init.zeros_(self.ve_gate.weight)
+
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
+                resid: torch.Tensor | None = None, ve: torch.Tensor | None = None,
+                ) -> torch.Tensor:
+        a = self.norm_1(x)
+        gate = None
+        if self.ve_gate is not None and ve is not None:
+            gate = torch.sigmoid(self.ve_gate(torch.cat([a[..., :6], ve[..., :6]], dim=-1)))
+        out = self.attn(a, cos, sin, ve=ve, ve_gate=gate)
+        x = resid[0] * x + out if resid is not None else x + out
+
+        h = self.norm_2(x)
+        m = self.mlp(h)
+        x = resid[1] * x + m if resid is not None else x + m
         return x
 
 
@@ -153,8 +235,10 @@ class Transformer(nn.Module):
     def __init__(self, cfg: ModelConfig) -> None:
         super().__init__()
         self.cfg = cfg
+        kv_dim = cfg.n_kv_heads * (cfg.dim // cfg.n_heads)
+
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.dim)
-        self.blocks = nn.ModuleList([Block(cfg) for _ in range(cfg.n_layers)])
+        self.blocks = nn.ModuleList([Block(cfg, has_value_embed=False) for _ in range(cfg.n_layers)])
         self.norm_f = RMSNorm(cfg.dim)
         self.lm_head = nn.Linear(cfg.dim, cfg.vocab_size, bias=False)
         if cfg.tie_embeddings:
@@ -170,6 +254,40 @@ class Transformer(nn.Module):
         for name, p in self.named_parameters():
             if name.endswith("o_proj.weight") or name.endswith("down.weight"):
                 torch.nn.init.normal_(p, mean=0.0, std=0.02 * scale)
+
+        # ---- residual-stream tricks --------------------------------------------
+        self._ve_lookup: dict[int, int] = {}
+        self.value_embeds: nn.ModuleList | None = None
+        if cfg.tricks:
+            assert cfg.dim >= 12 and kv_dim >= 6
+            # c per sublayer such that each block multiplies the stream by resid_scale
+            self.resid_lambdas = nn.Parameter(
+                torch.full((cfg.n_layers, 2), float(cfg.resid_scale) ** 0.5))
+            n_half = cfg.n_layers // 2
+            self.skip_gates = nn.Parameter(torch.full((n_half,), cfg.skip_gate_init))
+            self.smear_gate = nn.Linear(12, 1, bias=False)
+            nn.init.zeros_(self.smear_gate.weight)
+            self.smear_lambda = nn.Parameter(torch.zeros(1))
+            self.backout_lambda = nn.Parameter(torch.zeros(1))
+
+            planes = _value_embed_layers(cfg.n_layers, cfg.ve_layers)
+            if planes:
+                self.value_embeds = nn.ModuleList(
+                    [nn.Embedding(cfg.vocab_size, kv_dim) for _ in planes])
+                for emb in self.value_embeds:
+                    nn.init.normal_(emb.weight, mean=0.0, std=cfg.ve_init_std)
+                self._ve_lookup = {layer: plane for plane, layer in enumerate(planes)}
+                # the gauge of the gate reads the normed input; the block must
+                # know which layers actually carry an embedding
+                for i, b in enumerate(self.blocks):
+                    if i in self._ve_lookup:
+                        b.ve_gate = nn.Linear(12, 1, bias=False)
+                        nn.init.zeros_(b.ve_gate.weight)
+
+        if cfg.tricks and cfg.zero_init_out:
+            for name, p in self.named_parameters():
+                if name.endswith("o_proj.weight") or name.endswith("down.weight"):
+                    nn.init.zeros_(p)
 
     def _build_rope(self, seq_len: int, theta: float, device) -> None:
         cos, sin = build_rope(self.cfg.dim // self.cfg.n_heads, seq_len, theta, device)
@@ -189,8 +307,39 @@ class Transformer(nn.Module):
             self._build_rope(t, self.cfg.rope_theta, idx.device)
 
         x = self.tok_emb(idx)
-        for block in self.blocks:
-            x = block(x, self.rope_cos, self.rope_sin)
+
+        # smear: let every token peek one position back for free
+        if self.cfg.tricks:
+            prev = torch.cat([torch.zeros_like(x[:, :1]), x[:, :-1]], dim=1)
+            gate = torch.sigmoid(self.smear_gate(x[..., :12]))
+            x = x + self.smear_lambda * gate * prev
+
+        n_half = self.cfg.n_layers // 2
+        backout_after = (2 * self.cfg.n_layers) // 3 - 1
+        skips: list[torch.Tensor] = []
+        saved: torch.Tensor | None = None
+
+        for i, block in enumerate(self.blocks):
+            ve = None
+            if self.cfg.tricks and i in self._ve_lookup:
+                ve = self.value_embeds[self._ve_lookup[i]](idx)
+            resid = self.resid_lambdas[i] if self.cfg.tricks else None
+            x = block(x, self.rope_cos, self.rope_sin, resid=resid, ve=ve)
+
+            # U-Net skips: first half caches, second half adds back with a
+            # sigmoid gate (one gate per skip)
+            if self.cfg.tricks:
+                if i < n_half:
+                    skips.append(x)
+                elif skips:
+                    x = x + torch.sigmoid(self.skip_gates[n_half - len(skips)]) * skips.pop()
+                if i == backout_after:
+                    saved = x
+
+        # backout: subtract the mid-depth stream before the head
+        if self.cfg.tricks and saved is not None:
+            x = x - self.backout_lambda * saved
+
         x = self.norm_f(x)
         logits = self.lm_head(x)
 
@@ -239,7 +388,6 @@ class Transformer(nn.Module):
 # 0.6-0.8x the steps of a well-tuned AdamW at these model sizes. Embeddings,
 # norms and the head stay on AdamW, which is what everyone does.
 # --------------------------------------------------------------------------------------
-
 
 def zeropower_via_newtonschulz5(g: torch.Tensor, steps: int = 5, eps: float = 1e-7) -> torch.Tensor:
     a, b, c = 3.4445, -4.7750, 2.0315

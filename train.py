@@ -62,13 +62,18 @@ def get_batch(arr: np.ndarray, batch: int, seq_len: int, device):
     return torch.from_numpy(x).to(device), torch.from_numpy(y).to(device)
 
 
+# embeddings (token and value), the head, and the 1-row trick gates belong on
+# AdamW: orthogonalising an embedding table is meaningless, and the gates start at 0
+_ADAMW_ONLY = ("emb", "lm_head", "ve_gate", "smear_gate", "skip_gate")
+
+
 def build_param_groups(model: Transformer):
     """Muon gets the hidden 2-D matrices; everything else goes to AdamW."""
     muon, adamw_decay, adamw_no_decay = [], [], []
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        if p.ndim == 2 and "tok_emb" not in name and "lm_head" not in name:
+        if p.ndim == 2 and not any(s in name for s in _ADAMW_ONLY):
             muon.append(p)
         elif p.ndim >= 2:
             adamw_decay.append(p)
@@ -108,6 +113,8 @@ def main() -> None:
     ap.add_argument("--min-lr-ratio", type=float, default=0.1)
     ap.add_argument("--grad-clip", type=float, default=1.0)
     ap.add_argument("--optimizer", choices=["muon", "adamw"], default="muon")
+    ap.add_argument("--no-tricks", action="store_true",
+                    help="disable the residual-stream tricks (A/B baseline; ignored on --resume)")
     ap.add_argument("--dtype", choices=["auto", "bf16", "fp16", "fp32"], default="auto")
     ap.add_argument("--eval-every", type=int, default=250)
     ap.add_argument("--eval-batches", type=int, default=20)
@@ -161,11 +168,20 @@ def main() -> None:
         raise SystemExit("training data is shorter than one sequence - add more text")
 
     # ---- model ------------------------------------------------------------------
+    out = Path(args.out)
+    resume_ckpt = None
+    if args.resume and (out / "ckpt.pt").exists():
+        resume_ckpt = torch.load(out / "ckpt.pt", map_location=device, weights_only=False)
+
     cfg = ModelConfig(
         vocab_size=int(vocab_size), n_layers=preset["n_layers"], dim=preset["dim"],
         n_heads=preset["n_heads"], n_kv_heads=preset["n_kv_heads"],
-        ffn_hidden=preset["ffn_hidden"], seq_len=seq_len,
+        ffn_hidden=preset["ffn_hidden"], seq_len=seq_len, tricks=not args.no_tricks,
     )
+    if resume_ckpt is not None:
+        # the checkpoint's architecture wins; --no-tricks is only for fresh runs
+        cfg.tricks = "resid_lambdas" in resume_ckpt["model"]
+        print(f"[train] resuming: {'tricks on' if cfg.tricks else 'plain baseline'} (from checkpoint)")
     model = Transformer(cfg).to(device)
 
     if args.dtype == "auto":
@@ -183,7 +199,8 @@ def main() -> None:
 
     tokens_per_step = batch * seq_len * grad_accum
     print(f"[train] device={device} dtype={dtype_tag} params={model.n_params()/1e6:.2f}M "
-          f"(non-embedding {model.n_params(non_embedding=True)/1e6:.2f}M)")
+          f"(non-embedding {model.n_params(non_embedding=True)/1e6:.2f}M) "
+          f"| tricks={'on' if cfg.tricks else 'off'}")
     print(f"[train] batch={batch} x seq={seq_len} x accum={grad_accum} "
           f"= {tokens_per_step:,} tokens/step, {args.max_steps} steps "
           f"~ {tokens_per_step * args.max_steps/1e6:.0f}M tokens seen")
@@ -202,14 +219,13 @@ def main() -> None:
     ], lr=lr_adamw, betas=(0.9, 0.95), eps=1e-8))
     base_lrs = [g["lr"] for opt in optimizers for g in opt.param_groups]
 
-    out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     log_path = out / "log.csv"
     step = 0
     best_val = float("inf")
 
-    if args.resume and (out / "ckpt.pt").exists():
-        ckpt = torch.load(out / "ckpt.pt", map_location=device, weights_only=False)
+    if resume_ckpt is not None:
+        ckpt = resume_ckpt
         raw = model._orig_mod if hasattr(model, "_orig_mod") else model
         raw.load_state_dict(ckpt["model"])
         for opt, state in zip(optimizers, ckpt["optim"]):

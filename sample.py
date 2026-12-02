@@ -51,6 +51,10 @@ def main() -> None:
     torch.manual_seed(args.seed)
     device = torch.device(args.device)
     ckpt = torch.load(args.ckpt, map_location=device, weights_only=False)
+    # a checkpoint that predates the residual-stream tricks has no resid_lambdas:
+    # build the plain baseline for it, otherwise the trick parameters would be
+    # randomly initialised and silently change the model
+    ckpt["cfg"]["tricks"] = "resid_lambdas" in ckpt["model"]
     cfg = ModelConfig(**ckpt["cfg"])
     model = Transformer(cfg).to(device)
     model.load_state_dict(ckpt["model"])
