@@ -45,6 +45,9 @@ def main() -> None:
     ap.add_argument("--tokens", type=int, default=200)
     ap.add_argument("--temperature", type=float, default=0.8)
     ap.add_argument("--top-k", type=int, default=50)
+    ap.add_argument("--top-p", type=float, default=1.0,
+                    help="nucleus sampling: keep the smallest set of tokens whose "
+                         "probability reaches this (1.0 = off)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
@@ -80,7 +83,8 @@ def main() -> None:
     idx = torch.tensor([ids], dtype=torch.long, device=device)
 
     with torch.no_grad():
-        out = model.generate(idx, args.tokens, temperature=args.temperature, top_k=args.top_k)
+        out = model.generate(idx, args.tokens, temperature=args.temperature,
+                             top_k=args.top_k, top_p=args.top_p)
 
     gen = out[0, prompt_len:].tolist()
     print("-" * 70)

@@ -114,6 +114,18 @@ def test_preset_order_and_choice():
     assert presets.choose(3.98) == "micro"
 
 
+def test_steps_for_epochs():
+    assert presets.steps_for(175_000_000, 32768, 1) == 5341
+    assert presets.steps_for(175_000_000, 32768, 2) == 10681
+    assert presets.steps_for(1, 32768) == 1
+    try:
+        presets.steps_for(1000, 0)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("zero tokens/step must be rejected")
+
+
 def test_spare_vram_grows_the_batch():
     small = presets.fit("micro", 4)
     large = presets.fit("micro", 16)
@@ -164,6 +176,18 @@ def test_model_forward_backward():
             assert torch.isfinite(p.grad).all(), f"non-finite gradient in {name}"
             finite += 1
     assert finite > 0
+
+
+def test_model_top_p():
+    torch.manual_seed(0)
+    model = Transformer(tiny_config())
+    idx = torch.randint(0, 256, (1, 8))
+    torch.manual_seed(1)
+    plain = model.generate(idx, 8, temperature=1.0, top_k=None)
+    torch.manual_seed(1)
+    nucleus = model.generate(idx, 8, temperature=1.0, top_k=None, top_p=0.9)
+    assert plain.shape == nucleus.shape == (1, 16)
+    assert int(nucleus.min()) >= 0 and int(nucleus.max()) < 256
 
 
 def test_model_generate():
@@ -376,7 +400,8 @@ def test_sample_loads_a_tricks_checkpoint():
         ckpt = tmp / "best.pt"
         torch.save({"model": model.state_dict(), "cfg": cfg.__dict__, "val_loss": 1.0}, ckpt)
         result = run("sample.py", "--ckpt", str(ckpt), "--data", str(tmp / "nodata"),
-                     "--prompt", "hi", "--tokens", "2", "--device", "cpu")
+                     "--prompt", "hi", "--tokens", "2", "--device", "cpu",
+                     "--top-p", "0.9")
         assert result.returncode == 0, result.stderr + result.stdout
         assert "checkpoint val loss" in result.stdout
     finally:

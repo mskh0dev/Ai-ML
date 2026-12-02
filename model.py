@@ -415,7 +415,7 @@ class Transformer(nn.Module):
 
     @torch.no_grad()
     def generate(self, idx: torch.Tensor, max_new_tokens: int, temperature: float = 0.8,
-                 top_k: int | None = 50) -> torch.Tensor:
+                 top_k: int | None = 50, top_p: float = 1.0) -> torch.Tensor:
         self.eval()
         for _ in range(max_new_tokens):
             ctx = idx[:, -self.cfg.seq_len:]
@@ -425,6 +425,15 @@ class Transformer(nn.Module):
                 k = min(top_k, logits.size(-1))
                 thresh = torch.topk(logits, k).values[:, -1:]
                 logits = logits.masked_fill(logits < thresh, float("-inf"))
+            # nucleus sampling: keep the smallest set of tokens whose probability
+            # reaches top_p (at least one token), which trims the long tail that
+            # top_k alone leaves in place
+            if top_p < 1.0:
+                values, positions = torch.sort(logits, descending=True, dim=-1)
+                cumulative = F.softmax(values, dim=-1).cumsum(dim=-1)
+                cut = (cumulative - F.softmax(values, dim=-1)) > top_p
+                values = values.masked_fill(cut, float("-inf"))
+                logits = torch.full_like(logits, float("-inf")).scatter(1, positions, values)
             probs = F.softmax(logits, dim=-1)
             nxt = torch.multinomial(probs, num_samples=1)
             idx = torch.cat([idx, nxt], dim=1)

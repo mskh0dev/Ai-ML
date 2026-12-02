@@ -99,6 +99,18 @@ def shrink(batch: int, seq_len: int, tokens_per_step: int) -> tuple[int, int, in
     return batch, seq_len, accum_for(batch, seq_len, tokens_per_step)
 
 
+def steps_for(train_tokens: int, tokens_per_step: int, epochs: float = 1.0) -> int:
+    """Optimiser steps for N epochs over `train_tokens`.
+
+    `train.py --epochs` uses this so a run is measured in passes over the data
+    rather than in a hard-coded step count that means something different on
+    every preset.
+    """
+    if tokens_per_step <= 0:
+        raise ValueError("tokens_per_step must be positive")
+    return max(1, int(round(epochs * train_tokens / tokens_per_step)))
+
+
 def describe(preset_name: str) -> str:
     preset = PRESETS[preset_name]
     return (f"{preset['dim']}d x {preset['n_layers']}L ({preset['params']} params, "

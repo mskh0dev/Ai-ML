@@ -148,6 +148,10 @@ def make_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--out", default="out")
     ap.add_argument("--synthetic", action="store_true", help="random tokens, no dataset needed")
     ap.add_argument("--max-steps", type=int, default=5000)
+    ap.add_argument("--epochs", type=float, default=0.0,
+                    help="set --max-steps from this many passes over data/ (0 = off; "
+                         "the same step count means a different amount of data on every "
+                         "preset)")
     ap.add_argument("--batch", type=int, default=None, help="micro-batch per forward")
     ap.add_argument("--grad-accum", type=int, default=None)
     ap.add_argument("--seq-len", type=int, default=None)
@@ -209,10 +213,6 @@ def main() -> None:
                                   enabled=dtype_tag != "fp32")
     scaler = torch.amp.GradScaler(device.type, enabled=use_scaler)
 
-    max_steps = 30 if args.bench else args.max_steps
-    eval_every = 0 if args.bench else args.eval_every
-    save_every = 0 if args.bench else args.save_every
-
     dashboard = Dashboard(mode=args.tui)
     dashboard.start(f"{preset_name} · {args.out}",
                     f"{info.summary()} · vram<={budget:.1f} GB · {dtype_tag}")
@@ -243,6 +243,19 @@ def main() -> None:
 
     if len(train_arr) <= seq_len + 2:
         raise SystemExit("training data is shorter than one sequence - add more text")
+
+    if args.bench:
+        max_steps = 30
+    elif args.epochs > 0:
+        if args.synthetic:
+            raise SystemExit("--epochs needs --data: it counts the tokens in data/")
+        max_steps = presets.steps_for(len(train_arr), tokens_per_step, args.epochs)
+        print(f"[train] --epochs {args.epochs:g} over {len(train_arr):,} tokens "
+              f"-> {max_steps} steps")
+    else:
+        max_steps = args.max_steps
+    eval_every = 0 if args.bench else args.eval_every
+    save_every = 0 if args.bench else args.save_every
 
     # ---- model ------------------------------------------------------------------
     out = Path(args.out)
