@@ -257,12 +257,18 @@ def main() -> None:
     handles = {"train": open(out / "train.bin", "wb"), "val": open(out / "val.bin", "wb")}
     batch, batch_bytes, idx = [], 0, 0
 
+    eos_token = np.array([eos_id], dtype=dtype)
+
     def flush(batch, split):
         ids = encode(batch)
-        arr = np.concatenate(
-            [np.asarray(i, dtype=np.int64).astype(dtype) for i in ids]
-            + [np.array([eos_id], dtype=dtype)]
-        )
+        # one EOS per *document*. A batch is only an encoding unit: appending a
+        # single EOS after the batch welds up to 256 documents into one run-on
+        # stream, so the model never learns where a trace ends.
+        chunks = []
+        for doc_ids in ids:
+            chunks.append(np.asarray(doc_ids, dtype=np.int64).astype(dtype))
+            chunks.append(eos_token)
+        arr = np.concatenate(chunks)
         handles[split].write(arr.tobytes())
         stats[split][0] += int(arr.size)
         stats[split][1] += sum(len(d.encode("utf-8", errors="replace")) for d in batch)
