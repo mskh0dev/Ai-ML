@@ -179,7 +179,15 @@ def main() -> None:
 
     random.seed(args.seed)
     torch.manual_seed(args.seed)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    # post-training is training: GPU only, same as train.py
+    if not torch.cuda.is_available():
+        raise SystemExit(
+            "[post] CUDA is required: post-training has no CPU mode.\n"
+            "        check `nvidia-smi`, and install the CUDA wheel if needed:\n"
+            "        pip install torch --index-url https://download.pytorch.org/whl/cu124"
+        )
+    device = torch.device("cuda")
     tok = Tok(args.data)
 
     lr = args.lr if args.lr is not None else (1e-4 if args.mode == "sft" else 5e-5)
@@ -194,7 +202,9 @@ def main() -> None:
         for p in ref.parameters():
             p.requires_grad_(False)
 
-    amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else None
+    # bf16 where the GPU supports it, otherwise plain fp32: fp16 here would
+    # need a GradScaler, which post-training does not use
+    amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else None
     autocast = torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None)
 
     rows = read_jsonl(args.train)

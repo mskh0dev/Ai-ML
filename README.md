@@ -175,13 +175,16 @@ Data formats:
 
 ## Quickstart
 
+**Training is GPU-only.** `train.py` and `posttrain.py` refuse to start when no CUDA device is visible — a CPU run of a real schedule is not a useful measurement, so the stack does not pretend to offer one. Only `sample.py` (generation) falls back to the CPU.
+
 ```bash
 python -m venv .venv
 # Windows: .venv\Scripts\activate      Linux/macOS: source .venv/bin/activate
 pip install torch --index-url https://download.pytorch.org/whl/cu124   # match your driver
 pip install -r requirements.txt
+nvidia-smi   # train.py exits here if this does not show your GPU
 
-# 0) prove the install works, no dataset needed (30 seconds)
+# 0) prove the install works, no dataset needed (30 seconds, needs the GPU)
 python train.py --preset nano --synthetic --max-steps 30 --eval-every 100
 
 # 1) when your dataset lands (this one: the Fable-5.1 traces, see the section below)

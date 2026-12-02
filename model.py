@@ -44,8 +44,10 @@ Every trick is behind ModelConfig.tricks, so `python train.py --no-tricks` is
 the plain baseline for an A/B at the same compute. Checkpoints record the choice
 and sample.py restores it.
 
-It is deliberately plain PyTorch: no flash-attn build, no CUDA kernels, so it
-runs unmodified on a laptop GPU (RTX 3050, 4 GB) under Windows or Linux.
+It is deliberately plain PyTorch: no flash-attn build, no custom CUDA kernels, so
+it runs unmodified on a laptop GPU (RTX 3050, 4 GB) under Windows or Linux.
+Training requires CUDA (train.py and posttrain.py refuse to start without it);
+only sample.py can fall back to the CPU.
 """
 
 from __future__ import annotations

@@ -1,5 +1,9 @@
 """Train the transformer on one consumer GPU (tested shape: RTX 3050 4 GB).
 
+CUDA is required: train.py has no CPU mode (it exits with an error if no GPU
+is visible). Use `--synthetic` for a smoke test of the launch itself, not as a
+CPU fallback.
+
   python train.py --preset micro --data data          # your real dataset
   python train.py --preset micro --synthetic          # smoke test, no data needed
 
@@ -128,12 +132,19 @@ def main() -> None:
     preset = PRESETS[args.preset]
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
-    if torch.cuda.is_available():
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
-        torch.backends.cudnn.benchmark = True
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    # GPU only, by design: a CPU run of a real training schedule is not a
+    # useful measurement, so refuse instead of pretending it is
+    if not torch.cuda.is_available():
+        raise SystemExit(
+            "[train] CUDA is required: this trainer has no CPU mode.\n"
+            "        check `nvidia-smi`, and install the CUDA wheel if needed:\n"
+            "        pip install torch --index-url https://download.pytorch.org/whl/cu124"
+        )
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.backends.cudnn.benchmark = True
+    device = torch.device("cuda")
     batch = args.batch or preset["batch"]
     grad_accum = args.grad_accum or preset["grad_accum"]
     seq_len = args.seq_len or preset["seq_len"]
@@ -185,8 +196,8 @@ def main() -> None:
     model = Transformer(cfg).to(device)
 
     if args.dtype == "auto":
-        dtype_tag = "bf16" if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else (
-            "fp16" if device.type == "cuda" else "fp32")
+        # bf16 on Ampere and newer (the 3050 is sm_86), fp16 + GradScaler before that
+        dtype_tag = "bf16" if torch.cuda.is_bf16_supported() else "fp16"
     else:
         dtype_tag = args.dtype
     amp_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[dtype_tag]
