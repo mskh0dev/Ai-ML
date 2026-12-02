@@ -28,7 +28,7 @@ import gpu
 import presets
 import tui
 from model import ModelConfig, Transformer, state_has_tricks
-from train import _ADAMW_ONLY, build_param_groups
+from train import _ADAMW_ONLY, build_param_groups, optimizer_states_fit
 
 ROOT = Path(__file__).resolve().parent
 
@@ -236,6 +236,24 @@ def test_param_groups():
     for name, p in model.named_parameters():
         if any(s in name for s in _ADAMW_ONLY) and p.requires_grad:
             assert not any(p is q for q in muon), name
+
+
+def test_resume_optimizer_state_check():
+    from model import Muon
+
+    model = Transformer(tiny_config())
+    muon, decay, no_decay = build_param_groups(model)
+    optimizers = [Muon(muon, lr=0.02),
+                  torch.optim.AdamW([{"params": decay}, {"params": no_decay}], lr=1e-3)]
+    saved = [opt.state_dict() for opt in optimizers]
+    assert optimizer_states_fit(saved, optimizers)
+
+    # resuming the same checkpoint with --optimizer adamw: one optimizer, so the
+    # saved Muon moments must not be loaded into an AdamW state
+    adamw_only = [torch.optim.AdamW(
+        [{"params": decay + muon, "weight_decay": 0.1}, {"params": no_decay}], lr=1e-3)]
+    assert not optimizer_states_fit(saved, adamw_only)
+    assert not optimizer_states_fit([], optimizers)
 
 
 def test_muon_step_runs():

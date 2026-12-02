@@ -105,6 +105,27 @@ def build_param_groups(model: Transformer):
     return muon, adamw_decay, adamw_no_decay
 
 
+def optimizer_states_fit(saved: list[dict], optimizers) -> bool:
+    """Whether saved optimizer state_dicts match the current optimizer list.
+
+    `--resume` used to zip the two lists, so resuming a Muon run with
+    `--optimizer adamw` (or the reverse) silently loaded one optimizer's moments
+    into another's buffers. Optimizer ordering is derived from parameter names,
+    so shapes are a sound structural check: same number of optimizers, same
+    groups, same parameters per group.
+    """
+    if len(saved) != len(optimizers):
+        return False
+    for state, opt in zip(saved, optimizers):
+        groups = state.get("param_groups", [])
+        if len(groups) != len(opt.param_groups):
+            return False
+        for saved_group, live_group in zip(groups, opt.param_groups):
+            if len(saved_group.get("params", [])) != len(live_group["params"]):
+                return False
+    return True
+
+
 def evaluate(model, val_batches, autocast_ctx):
     model.eval()
     total, count = 0.0, 0
@@ -309,7 +330,13 @@ def main() -> None:
         ckpt = resume_ckpt
         raw = model._orig_mod if hasattr(model, "_orig_mod") else model
         raw.load_state_dict(ckpt["model"])
-        for opt, state in zip(optimizers, ckpt["optim"][:len(optimizers)]):
+        saved_opts = ckpt.get("optim") or []
+        if not optimizer_states_fit(saved_opts, optimizers):
+            raise SystemExit(
+                f"[train] {out}/ckpt.pt was saved with a different optimizer setup "
+                f"({len(saved_opts)} optimizer state(s), {len(optimizers)} now).\n"
+                "        resume with the same --optimizer and --no-tricks, or start a fresh run")
+        for opt, state in zip(optimizers, saved_opts):
             opt.load_state_dict(state)
         step = ckpt["step"]
         best_val = ckpt.get("best_val", best_val)

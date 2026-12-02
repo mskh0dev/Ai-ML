@@ -1,5 +1,7 @@
 # Ai-ML — training a language model on a 4 GB laptop GPU
 
+[![tests](https://github.com/mskh0dev/Ai-ML/actions/workflows/tests.yml/badge.svg)](https://github.com/mskh0dev/Ai-ML/actions/workflows/tests.yml)
+
 A complete, dependency-light pretraining stack for one **RTX 3050 (4 GB)**:
 
 | file | what it is |
@@ -209,7 +211,7 @@ python prepare_data.py --hf MoreThought/Fable-5.1-Max-Reasoning-Filtered-10000x 
 python train.py --preset micro --data data --max-steps 6000
 
 # 3) watch it talk
-python sample.py --ckpt out/best.pt --data data --prompt "Once upon a time" --tokens 200
+python sample.py --ckpt out/best.pt --data data --prompt "Once upon a time" --tokens 200 --top-p 0.9
 
 # 4) + 5) optional: the Fable-5.2 style second half (see Part 4)
 python posttrain.py sft --data data --init out/best.pt --train examples/posttrain_sft.jsonl --out out/sft --steps 100
@@ -311,6 +313,12 @@ Things that matter for this file:
 - **This is the SFT half of the Fable recipe, not pretraining data.** Stage 1 (`train.py`) teaches the tags, the tool-call syntax and code statistics. Stage 2 (`posttrain.py sft`) is where the traces actually pay off: split each row into `prompt` = everything up to the last assistant turn and `response` = that turn, which is exactly the `{"prompt", "response"}` format the SFT loader wants. Select the assistant turns only — training on `tool` output teaches the model to imitate a filesystem, not to reason.
 
 What to expect: a 15M-parameter model trained for a few hours will produce syntactically plausible tool calls and plausible-looking diffs, and will be wrong most of the time. It will not behave like Fable 5.2; the point of this run is that the loss curve, the BPB and the recipe are real, so you can measure what your changes do.
+
+## Tests
+
+`python tests.py` runs the CPU suite: presets and VRAM maths, model forward/backward and generation, optimizer grouping, the tokenizer/data pipeline including EOS boundaries, the dashboard against a simulated terminal, and checkpoint loading for both architecture versions. It needs no GPU and takes about a minute; GitHub Actions runs it on Python 3.11 and 3.12 for every push (`.github/workflows/tests.yml`).
+
+The GPU-only paths — real training, the OOM rescue, tok/s — are not in the suite. Check those on the card with `python train.py --bench --data data`.
 
 ## How to read your run
 
