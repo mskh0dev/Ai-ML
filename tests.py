@@ -401,6 +401,28 @@ def test_sample_loads_a_plain_baseline_checkpoint():
 # ----------------------------------------------------------------------------------
 # post-training pieces
 # ----------------------------------------------------------------------------------
+def test_posttrain_best_direction():
+    import posttrain
+
+    assert posttrain.is_better("sft", 3.0, 4.0)
+    assert not posttrain.is_better("sft", 5.0, 4.0)
+    assert posttrain.is_better("dpo", 0.8, 0.5)
+    assert not posttrain.is_better("dpo", 0.4, 0.5)
+
+
+def test_posttrain_holdout():
+    import posttrain
+
+    rows = [{"i": i} for i in range(10)]
+    val, train = posttrain.holdout(rows, 0.2)
+    assert len(val) == 2 and len(train) == 8
+    assert val[0]["i"] == 0 and train[0]["i"] == 2
+    val, train = posttrain.holdout(rows, 0.0)
+    assert val == [] and train == rows
+    val, train = posttrain.holdout(rows[:3], 0.5)
+    assert val == [] and train == rows[:3]
+
+
 def test_posttrain_batching():
     import posttrain
 

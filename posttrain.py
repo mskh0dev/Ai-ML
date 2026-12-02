@@ -125,6 +125,24 @@ def seq_logprob(model, ids, labels):
     return (logp * mask).sum(-1)
 
 
+def holdout(rows: list[dict], frac: float) -> tuple[list[dict], list[dict]]:
+    """Deterministic (val, train) split: the first rows, never shuffled.
+
+    `frac <= 0` means "no validation", and a corpus under 5 examples has no
+    held-out split either. The previous `max(1, ...)` turned `--eval-frac 0`
+    into a one-example validation set, which is not what it says.
+    """
+    if frac <= 0 or len(rows) < 5:
+        return [], list(rows)
+    n_val = min(len(rows) - 1, max(1, int(len(rows) * frac)))
+    return list(rows[:n_val]), list(rows[n_val:])
+
+
+def is_better(mode: str, score: float, best: float) -> bool:
+    """SFT minimises validation loss; DPO maximises preference accuracy."""
+    return score < best if mode == "sft" else score > best
+
+
 def batches(rows, batch, shuffle=True):
     order = list(range(len(rows)))
     if shuffle:
@@ -206,8 +224,7 @@ def main() -> None:
     autocast = torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None)
 
     rows = read_jsonl(args.train)
-    n_val = max(1, int(len(rows) * args.eval_frac)) if len(rows) >= 5 else 0
-    val_rows, train_rows = rows[:n_val], rows[n_val:]
+    val_rows, train_rows = holdout(rows, args.eval_frac)
 
     builder = build_sft if args.mode == "sft" else build_dpo
     def prep(row):
@@ -225,7 +242,9 @@ def main() -> None:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     opt = make_optimizer(model, lr, args.weight_decay)
-    best = float("-inf")
+    # SFT keeps the lowest val loss, DPO the highest preference accuracy; the
+    # old single -inf start made every SFT eval look better than the last one
+    best = float("inf") if args.mode == "sft" else float("-inf")
     step = 0
 
     def evaluate(rows_eval):
@@ -300,12 +319,10 @@ def main() -> None:
             score = evaluate(val_rows)
             if args.mode == "sft":
                 print(f"  -> val loss {score:.4f}", flush=True)
-                better = -score > best
             else:
                 print(f"  -> val preference accuracy {score:.3f}", flush=True)
-                better = score > best
-            if better:
-                best = -score if args.mode == "sft" else score
+            if is_better(args.mode, score, best):
+                best = score
                 torch.save({"model": model.state_dict(), "cfg": cfg.__dict__, "step": step + 1,
                             "val_loss": best if args.mode == "sft" else None}, out / "best.pt")
 
