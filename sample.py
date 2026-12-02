@@ -6,11 +6,12 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 
 import torch
 
-from model import ModelConfig, Transformer
+from model import ModelConfig, Transformer, state_has_tricks
 
 
 def load_tokenizer(data_dir: Path):
@@ -54,7 +55,7 @@ def main() -> None:
     # a checkpoint that predates the residual-stream tricks has no resid_lambdas:
     # build the plain baseline for it, otherwise the trick parameters would be
     # randomly initialised and silently change the model
-    ckpt["cfg"]["tricks"] = "resid_lambdas" in ckpt["model"]
+    ckpt["cfg"]["tricks"] = state_has_tricks(ckpt["model"])
     cfg = ModelConfig(**ckpt["cfg"])
     model = Transformer(cfg).to(device)
     model.load_state_dict(ckpt["model"])
@@ -62,6 +63,17 @@ def main() -> None:
 
     mode, tok = load_tokenizer(Path(args.data))
     eos_id = 256 if mode == "bytes" else tok.token_to_id("<|endoftext|>")
+    # prepare_data.py records the EOS id it actually trained on; a tokenizer built
+    # elsewhere (or a fine-tuned vocab) can disagree with the default guess
+    meta_path = Path(args.data) / "meta.json"
+    if meta_path.exists():
+        try:
+            eos_id = int(json.loads(meta_path.read_text()).get("eos_id", eos_id))
+        except (ValueError, TypeError):
+            pass
+    if eos_id is None:
+        raise SystemExit("[sample] this tokenizer has no <|endoftext|> token: "
+                         "rebuild data/ with prepare_data.py")
 
     ids = encode(mode, tok, args.prompt, eos_id) or [eos_id]
     prompt_len = len(ids)

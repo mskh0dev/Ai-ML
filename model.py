@@ -137,6 +137,17 @@ def require_cuda(tag: str) -> None:
     )
 
 
+def state_has_tricks(state: dict) -> bool:
+    """Whether a saved state_dict was trained with the residual-stream tricks.
+
+    The value of a checkpoint's `tricks` flag is not the flag to trust: an older
+    checkpoint has no such key and must load as the plain baseline, while a
+    checkpoint trained with the tricks has `resid_lambdas`. `sample.py`,
+    `train.py --resume` and the tests all ask this one question.
+    """
+    return "resid_lambdas" in state
+
+
 def build_rope(dim: int, seq_len: int, theta: float, device=None):
     """cos/sin tables for interleaved (GPT-NeoX style) rotary embeddings."""
     inv_freq = 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float32, device=device) / dim))
@@ -389,9 +400,17 @@ class Transformer(nn.Module):
         return loss, None
 
     def n_params(self, non_embedding: bool = False) -> int:
+        """Total parameters, or the block/attention parameters only.
+
+        `non_embedding` excludes the token embedding *and* the value embeddings:
+        both are lookups that cost no matmul FLOPs, which is the comparison
+        "like for like" against a model that has no value embeddings at all.
+        """
         n = sum(p.numel() for p in self.parameters())
         if non_embedding:
             n -= self.tok_emb.weight.numel()
+            if self.value_embeds is not None:
+                n -= sum(e.weight.numel() for e in self.value_embeds)
         return n
 
     @torch.no_grad()

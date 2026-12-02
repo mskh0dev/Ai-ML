@@ -50,12 +50,15 @@ def _utf8(stream) -> bool:
     return encoding in ("utf8", "utf8mb4", "cp65001")
 
 
-def fmt_time(seconds: float | None) -> str:
+def fmt_time(seconds: float | None, short: bool = False) -> str:
+    """HH:MM:SS, or HH:MM on a narrow terminal."""
     if seconds is None or seconds != seconds or seconds in (float("inf"), 0):
-        return "--:--:--"
+        return "--:--" if short else "--:--:--"
     seconds = int(max(0, seconds))
     hours, rem = divmod(seconds, 3600)
     minutes, secs = divmod(rem, 60)
+    if short:
+        return f"{hours:02d}:{minutes:02d}"
     return f"{hours:02d}:{minutes:02d}:{secs:02d}"
 
 
@@ -148,6 +151,17 @@ class Dashboard:
         seen = f"{m.get('tokens', 0) / 1e6:,.1f}M tokens"
         rescues = m.get("oom_rescues", 0)
         oom_text = f"oom {rescues}" if rescues else "oom 0"
+        # a 40-column terminal cannot show every field: keep the ones that
+        # answer "is it learning and when will it end", drop the gracenotes
+        compact = inner < 56
+        if compact:
+            tps, eta = f"{m.get('tok_per_s', 0) / 1000:.1f}k t/s", fmt_time(m.get("eta"), short=True)
+            stats_line = f"  train {loss_text}  val {val_text}  bpb {bpb_text}"
+            run_line = f"  lr {lr_text}  {tps}  eta {eta}"
+        else:
+            stats_line = (f"  train {loss_text}  val {val_text}  "
+                          f"bpb {bpb_text}  ppl {ppl_text}")
+            run_line = f"  lr {lr_text}  {tps}  {peak}  {seen}  {oom_text}  eta {eta}"
 
         step_label = f"  {step:>6}/{total:<6} "
         # keep the row inside the box: the bar absorbs whatever is left, and the
@@ -155,7 +169,7 @@ class Dashboard:
         bar_width = max(6, inner - len(step_label) - 7)
         progress = bar(fraction, bar_width, full, empty)
 
-        spark_width = max(10, inner - 24)
+        spark_width = max(6, inner - 16)
         histogram = spark(self.losses, spark_width, glyphs)
 
         # a border row is 2 wider than the text rows it wraps, so this keeps
@@ -171,8 +185,8 @@ class Dashboard:
             self._row(f"  {self._subtitle}", inner, sep),
             self._row(f"{step_label}{progress} {fraction * 100:5.1f}%", inner, sep),
             self._row(f"  loss {loss_text:<7} {histogram}", inner, sep),
-            self._row(f"  train {loss_text}  val {val_text}  bpb {bpb_text}  ppl {ppl_text}", inner, sep),
-            self._row(f"  lr {lr_text}  {tps}  {peak}  {seen}  {oom_text}  eta {eta}", inner, sep),
+            self._row(stats_line, inner, sep),
+            self._row(run_line, inner, sep),
             bottom,
         ]
         frame = "\n".join(lines) + "\n"

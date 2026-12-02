@@ -10,6 +10,7 @@ A complete, dependency-light pretraining stack for one **RTX 3050 (4 GB)**:
 | `presets.py` | model sizes from 2 GB to 24 GB, and the VRAM → micro-batch/accumulation maths |
 | `gpu.py` | device discovery: name, VRAM, compute capability, bf16, SDPA backends, the `--vram` budget, dtype |
 | `tui.py` | the live dashboard (`--tui`), standard library only; `python tui.py --demo` animates a fake run |
+| `tests.py` | CPU test suite: presets, model, grouping, data boundaries, dashboard, checkpoints (`python tests.py`, no GPU) |
 | `sample.py` | generate text from a checkpoint |
 | `posttrain.py` | SFT + DPO — the Constitutional-AI second half of the recipe |
 | `constitution.md` | starter constitution; it is training data, not docs |
@@ -254,6 +255,7 @@ python train.py --bench --data data                    # 30 steps: tokens/s + pe
 python train.py --data data            # live dashboard
 python train.py --data data --tui off  # plain line-per-log (what a piped run does automatically)
 python tui.py --demo                   # look at the layout without a GPU
+python tests.py                        # the CPU test suite (~1 minute, no GPU)
 ```
 
 It shows step progress with ETA, a loss sparkline, train/val loss, bits-per-byte, perplexity, the LR factor, tokens/s, peak VRAM, tokens seen and the number of OOM rescues. `log.csv` is written either way, and `--tui` is standard library only (no `rich`, no `curses` wheel).

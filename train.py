@@ -49,7 +49,7 @@ import torch
 
 import gpu
 import presets
-from model import ModelConfig, Muon, Transformer, require_cuda
+from model import ModelConfig, Muon, Transformer, require_cuda, state_has_tricks
 from tui import Dashboard, fmt_time
 
 PRESETS = presets.PRESETS
@@ -257,7 +257,7 @@ def main() -> None:
     )
     if resume_ckpt is not None:
         # the checkpoint's architecture wins; --no-tricks is only for fresh runs
-        cfg.tricks = "resid_lambdas" in resume_ckpt["model"]
+        cfg.tricks = state_has_tricks(resume_ckpt["model"])
         print(f"[train] resuming: {'tricks on' if cfg.tricks else 'plain baseline'} (from checkpoint)")
     model = Transformer(cfg).to(device)
 
