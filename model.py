@@ -53,6 +53,7 @@ only sample.py can fall back to the CPU.
 from __future__ import annotations
 
 import math
+import sys
 from dataclasses import dataclass
 
 import torch
@@ -103,6 +104,37 @@ class RMSNorm(nn.Module):
         x = x.float()
         x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
         return (x * self.weight.float()).to(dtype)
+
+
+def require_cuda(tag: str) -> None:
+    """Exit with a useful message when training cannot use a GPU.
+
+    The most common failure by far is a CPU-only torch wheel: `pip install torch`
+    from PyPI installs a build with no CUDA runtime even though `nvidia-smi`
+    shows a GPU, and a later `pip install torch --index-url ...` then just says
+    "Requirement already satisfied" and leaves the CPU build in place. Say which
+    of those it is, and give the command that actually replaces the wheel.
+    """
+    if torch.cuda.is_available():
+        return
+    if torch.version.cuda is None:
+        found = "CPU-only torch build (no CUDA runtime compiled in)"
+    else:
+        found = (f"torch {torch.__version__} with CUDA {torch.version.cuda}, "
+                 f"but no usable CUDA device")
+    raise SystemExit(
+        f"[{tag}] CUDA is required: training has no CPU mode\n"
+        f"      found: {found}\n"
+        f"      plain `pip install torch` from PyPI is a CPU-only build, and a\n"
+        f"      later `pip install torch --index-url ...` says 'already satisfied'\n"
+        f"      and leaves it in place. Replace the wheel; pick the index that has\n"
+        f"      a build for Python {sys.version_info.major}.{sys.version_info.minor}\n"
+        f"      (Python 3.14: cu130 or cu126 -- cu128 has no cp314 build):\n"
+        f"        pip install --force-reinstall torch --index-url "
+        f"https://download.pytorch.org/whl/cu130\n"
+        f"        python -c \"import torch, sys; print(torch.__version__, torch.cuda.is_available())\"\n"
+        f"      the version must end in +cuNNN and print True"
+    )
 
 
 def build_rope(dim: int, seq_len: int, theta: float, device=None):

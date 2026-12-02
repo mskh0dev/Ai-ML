@@ -180,9 +180,19 @@ Data formats:
 ```bash
 python -m venv .venv
 # Windows: .venv\Scripts\activate      Linux/macOS: source .venv/bin/activate
-pip install torch --index-url https://download.pytorch.org/whl/cu124   # match your driver
+pip install --force-reinstall torch --index-url https://download.pytorch.org/whl/cu130   # match your driver
 pip install -r requirements.txt
-nvidia-smi   # train.py exits here if this does not show your GPU
+python -c "import torch, sys; print(torch.__version__, torch.cuda.is_available())"   # 2.14.1+cu130 True
+
+# plain `pip install torch` from PyPI is a CPU-only build on Windows: train.py
+# then sees torch.cuda.is_available() == False even though nvidia-smi shows the
+# GPU, and `pip install torch --index-url ...` just says 'already satisfied'
+# -- use --force-reinstall (above) to actually replace the wheel.
+#
+# Pick the index that has a build for your Python version. For Python 3.14:
+#   cu126 -> torch 2.14.1   cu130 -> torch 2.14.1   cu128 -> stops at 2.11.0
+# so cu128 (the usual article recommendation) is the one that fails there.
+# Check with: pip index versions torch --index-url https://download.pytorch.org/whl/cu130
 
 # 0) prove the install works, no dataset needed (30 seconds, needs the GPU)
 python train.py --preset nano --synthetic --max-steps 30 --eval-every 100
