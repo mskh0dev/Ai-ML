@@ -224,7 +224,7 @@ python posttrain.py dpo --data data --init out/sft/best.pt --train examples/post
 ```bash
 python train.py --list-gpus                             # what this stack sees, in detail
 python gpu.py --index 1                                # torch's own view of card 1
-python train.py --data data                            # budget = 90% of min(total, free)
+python train.py --data data                            # budget = the card's total VRAM
 python train.py --vram 4 --data data                   # budget 4 GB (a shared/capped card)
 python train.py --gpu 1 --vram 8 --data data           # second card, 8 GB budget
 python train.py --preset small --vram 8 --data data    # override the auto-chosen model
@@ -232,6 +232,8 @@ python train.py --bench --data data                    # 30 steps: tokens/s + pe
 ```
 
 `--vram` is a budget, not a claim about the physical card: it is what picks the preset and the micro-batch, so you can train under the ceiling on purpose (laptop dGPUs, a display attached to the same card, a second job in the queue). `--gpu` selects the device; everything else adapts.
+
+`auto` uses the card's **total** VRAM, deliberately. Windows/WDDM reports far less free memory than the card has (a 4 GB 3050 shows `3.2 GB free`), and budgeting from that would drop a 4 GB card to the 3× smaller `nano` preset for no reason — `micro` peaks at ~0.9 GB of 4 GB. If something else is really holding the VRAM, the OOM rescue handles it and says so.
 
 | preset | params | sized for | micro-batch × seq × accum | tokens/step |
 |---|---|---|---|---|

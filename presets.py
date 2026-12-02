@@ -41,10 +41,14 @@ PRESETS = {
 
 
 def choose(vram_gb: float) -> str:
-    """The largest preset that fits a VRAM budget (at least `tiny`)."""
+    """The largest preset that fits a VRAM budget (at least `tiny`).
+
+    A 100 MB tolerance because cards round down (a "4 GB" RTX 3050 reports 3.98
+    GiB in some drivers), and losing a whole preset to rounding would be silly.
+    """
     name = "tiny"
     for candidate, preset in PRESETS.items():
-        if vram_gb >= preset["vram"]:
+        if vram_gb + 0.1 >= preset["vram"]:
             name = candidate
     return name
 
@@ -59,14 +63,17 @@ def fit(preset_name: str, vram_gb: float, seq_len: int | None = None,
     """Sizing for one preset under one VRAM budget.
 
     A budget larger than the preset needs grows the micro-batch (better GPU
-    utilisation) and shrinks accumulation, so tokens/step stays constant.
+    utilisation) and shrinks accumulation, so tokens/step stays constant. A
+    budget smaller than the preset needs does *not* shrink it: the preset's own
+    micro-batch is the sensible starting point, and a real out-of-memory step is
+    handled by the trainer's rescue (which halves the batch for that run).
     Explicit `seq_len`, `batch` and `grad_accum` always win; an explicit batch
     still gets an accumulation that keeps the tokens/step constant.
     """
     preset = PRESETS[preset_name]
     seq = int(seq_len or preset["seq_len"])
     if batch is None:
-        ratio = max(0.5, vram_gb / preset["vram"])
+        ratio = max(1.0, vram_gb / preset["vram"])
         batch = max(1, round(preset["batch"] * min(ratio, 4.0)))
     batch = int(batch)
     if grad_accum is None:

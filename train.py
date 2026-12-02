@@ -9,7 +9,8 @@ is visible). `--synthetic` is a smoke test of the launch, not a CPU fallback.
   python train.py --list-gpus                         # what this stack sees
   python train.py --bench --data data                 # 30 steps, tok/s only
 
-Sizing: `--vram` is the budget (auto = 90% of min(total, free)); the preset is
+Sizing: `--vram` is the budget (auto = the card's total VRAM, because Windows
+reports far less free memory than the card has); the preset is
 chosen from it (tiny 2, nano 3, micro 4, small 6, base 12, large 24 GB) and the
 micro-batch grows with spare room. Every preset advances 32K tokens per step.
 If a step still runs out of memory, the trainer halves the micro-batch and
@@ -136,7 +137,7 @@ def make_arg_parser() -> argparse.ArgumentParser:
                     help="model size; auto picks the largest that fits --vram")
     ap.add_argument("--vram", default="auto",
                     help="VRAM budget in GB for the preset/batch sizing, or auto "
-                         "(90%% of min(total, free))")
+                         "(the card's total VRAM)")
     ap.add_argument("--gpu", type=int, default=0, help="CUDA device index (--list-gpus)")
     ap.add_argument("--list-gpus", action="store_true", help="print the GPUs and exit")
     ap.add_argument("--bench", action="store_true",
@@ -376,14 +377,16 @@ def main() -> None:
             done = step + 1 - step_start
             eta = (max_steps - step - 1) * (elapsed / max(1, done))
 
+            lr_now = base_lrs[0] * scale  # the actual Muon LR, not the schedule factor
             if dashboard.on:
                 dashboard.update(dict(
-                    step=step + 1, max_steps=max_steps, loss=step_loss, lr_scale=scale,
+                    step=step + 1, max_steps=max_steps, loss=step_loss, lr=lr_now,
                     tok_per_s=tps, peak_gb=peak_gb, tokens=tokens_done, eta=eta,
                     oom_rescues=oom_rescues, **last,
                 ))
             elif (step + 1) % args.log_every == 0:
-                print(f"step {step+1:>6}/{max_steps} | loss {step_loss:.4f} | lr {scale:.3f} | "
+                print(f"step {step+1:>6}/{max_steps} | loss {step_loss:.4f} | "
+                      f"lr {lr_now:.2e} (x{scale:.3f}) | "
                       f"{tps:,.0f} tok/s | {peak_gb:.2f} GB peak", flush=True)
 
             if eval_every and val_batches and (step + 1) % eval_every == 0:
@@ -397,7 +400,7 @@ def main() -> None:
                       flush=True)
                 if dashboard.on:
                     dashboard.update(dict(
-                        step=step + 1, max_steps=max_steps, loss=step_loss, lr_scale=scale,
+                        step=step + 1, max_steps=max_steps, loss=step_loss, lr=lr_now,
                         tok_per_s=tps, peak_gb=peak_gb, tokens=tokens_done, eta=eta,
                         oom_rescues=oom_rescues, **last,
                     ))

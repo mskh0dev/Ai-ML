@@ -113,13 +113,17 @@ def pick_device(index: int | None = None) -> torch.device:
 def vram_budget(info: GpuInfo, spec: str | float | None = "auto") -> float:
     """Turn `--vram auto|N` into a budget in GB.
 
-    `auto` is 90% of min(total, free): the desktop compositor, the driver and
-    the CUDA context all live outside the allocator's accounting, and a laptop
-    dGPU with 4 GB often has a display attached to the iGPU that steals a slice.
-    An explicit number lets you train under the physical ceiling on purpose.
+    `auto` is the card's *total* VRAM, not its free memory. Windows/WDDM always
+    reports less free memory than the card has (on a 4 GB laptop 3050: 3.2 GB),
+    and the presets are already sized with room for the driver and the desktop --
+    `micro` peaks under 1 GB of a 4 GB card. Budgeting from `free` would silently
+    drop a 4 GB card to the 3x smaller `nano` preset. If something else really is
+    holding VRAM, the trainer's out-of-memory rescue handles it.
+
+    An explicit number lets you train under a lower ceiling on purpose.
     """
     if spec in (None, "", "auto"):
-        return max(1.0, min(info.total_gb, info.free_gb) * 0.9)
+        return max(1.0, info.total_gb)
     try:
         budget = float(spec)
     except (TypeError, ValueError):

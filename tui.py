@@ -24,8 +24,6 @@ SPARK_ASCII = ".:-=+*%@#"
 BAR_FULL, BAR_EMPTY = "█", "░"
 BAR_FULL_ASCII, BAR_EMPTY_ASCII = "#", "-"
 
-HEIGHT = 9
-
 
 def _enable_windows_vt() -> None:
     """Turn on ANSI escape handling for the Windows console (10+)."""
@@ -144,7 +142,7 @@ class Dashboard:
         val_text = f"{m['val_loss']:.4f}" if m.get("val_loss") is not None else "----"
         bpb_text = f"{m['val_bpb']:.4f}" if m.get("val_bpb") is not None else "----"
         ppl_text = f"{m['ppl']:,.1f}" if m.get("ppl") is not None else "----"
-        lr_text = f"{m.get('lr_scale', 0.0):.4f}"
+        lr_text = f"{m.get('lr', 0.0):.2e}"
         tps = f"{m.get('tok_per_s', 0):,.0f} tok/s"
         peak = f"{m.get('peak_gb', 0.0):.2f} GB peak"
         seen = f"{m.get('tokens', 0) / 1e6:,.1f}M tokens"
@@ -179,9 +177,12 @@ class Dashboard:
         ]
         frame = "\n".join(lines) + "\n"
         if self.tty:
-            move = f"\x1b[{HEIGHT}A" if self._drawn else ""
+            move = f"\x1b[{self._drawn}A" if self._drawn else ""
             frame = move + "".join("\x1b[2K" + line for line in frame.splitlines(keepends=True))
-            self._drawn = HEIGHT
+            # move up by exactly the number of lines this frame wrote: a fixed
+            # constant that is one too large slides the box down the screen on
+            # every redraw and leaves a trail of bottom borders
+            self._drawn = len(lines)
         return frame
 
     @staticmethod
