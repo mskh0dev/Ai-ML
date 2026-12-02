@@ -40,7 +40,8 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-from model import ModelConfig, Transformer
+import gpu
+from model import ModelConfig, Transformer, require_cuda
 
 
 class Tok:
@@ -175,19 +176,16 @@ def main() -> None:
     ap.add_argument("--save-every", type=int, default=100)
     ap.add_argument("--log-every", type=int, default=10)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--gpu", type=int, default=0, help="CUDA device index")
     args = ap.parse_args()
 
     random.seed(args.seed)
     torch.manual_seed(args.seed)
 
     # post-training is training: GPU only, same as train.py
-    if not torch.cuda.is_available():
-        raise SystemExit(
-            "[post] CUDA is required: post-training has no CPU mode.\n"
-            "        check `nvidia-smi`, and install the CUDA wheel if needed:\n"
-            "        pip install torch --index-url https://download.pytorch.org/whl/cu124"
-        )
-    device = torch.device("cuda")
+    require_cuda("post")
+    device = gpu.pick_device(args.gpu)
+    print(f"[post] {gpu.describe(args.gpu).summary()}")
     tok = Tok(args.data)
 
     lr = args.lr if args.lr is not None else (1e-4 if args.mode == "sft" else 5e-5)

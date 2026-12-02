@@ -6,7 +6,10 @@ A complete, dependency-light pretraining stack for one **RTX 3050 (4 GB)**:
 |---|---|
 | `prepare_data.py` | text / JSONL / chat traces (pandas, `hf://` or local) → BPE tokenizer + packed `uint16` token bins |
 | `model.py` | modern decoder-only transformer (RMSNorm, RoPE, GQA, QK-norm, SwiGLU, tied embeddings) + the speedrun residual tricks + **Muon** optimizer |
-| `train.py` | the training loop: bf16/fp16 autocast, cosine schedule, grad accumulation, val loss + bits/byte, checkpoint/resume |
+| `train.py` | the training loop: bf16/fp16 autocast, cosine schedule, grad accumulation, val loss + bits/byte, checkpoint/resume, VRAM budgeting, OOM auto-rescue, live TUI |
+| `presets.py` | model sizes from 2 GB to 24 GB, and the VRAM → micro-batch/accumulation maths |
+| `gpu.py` | device discovery: name, VRAM, compute capability, bf16, SDPA backends, the `--vram` budget, dtype |
+| `tui.py` | the live dashboard (`--tui`), standard library only; `python tui.py --demo` animates a fake run |
 | `sample.py` | generate text from a checkpoint |
 | `posttrain.py` | SFT + DPO — the Constitutional-AI second half of the recipe |
 | `constitution.md` | starter constitution; it is training data, not docs |
@@ -214,15 +217,44 @@ python posttrain.py dpo --data data --init out/sft/best.pt --train examples/post
 
 `--resume` continues from `out/ckpt.pt`. `out/log.csv` has every eval; `out/best.pt` is the best-val checkpoint.
 
-## Presets for 4 GB
+## GPUs, VRAM budgets and the TUI
 
-| preset | params | micro-batch × seq × accum | tokens/step | if you OOM |
+**Any CUDA GPU works, from 2 GB to 80 GB.** The trainer asks the driver what it has and sizes itself:
+
+```bash
+python train.py --list-gpus                             # what this stack sees, in detail
+python gpu.py --index 1                                # torch's own view of card 1
+python train.py --data data                            # budget = 90% of min(total, free)
+python train.py --vram 4 --data data                   # budget 4 GB (a shared/capped card)
+python train.py --gpu 1 --vram 8 --data data           # second card, 8 GB budget
+python train.py --preset small --vram 8 --data data    # override the auto-chosen model
+python train.py --bench --data data                    # 30 steps: tokens/s + peak VRAM, no checkpoints
+```
+
+`--vram` is a budget, not a claim about the physical card: it is what picks the preset and the micro-batch, so you can train under the ceiling on purpose (laptop dGPUs, a display attached to the same card, a second job in the queue). `--gpu` selects the device; everything else adapts.
+
+| preset | params | sized for | micro-batch × seq × accum | tokens/step |
 |---|---|---|---|---|
-| `nano` | 4.5M | 8 × 512 × 8 | 32K | drop `--batch` to 4 |
-| `micro` (default) | 15M | 4 × 512 × 16 | 32K | `--batch 2 --grad-accum 32` |
-| `small` | 38M | 2 × 512 × 32 | 32K | `--batch 1`, or `--seq-len 256` |
+| `tiny` | 1.8M | 2 GB | 8 × 256 × 16 | 32K |
+| `nano` | 4.5M | 3 GB | 8 × 512 × 8 | 32K |
+| `micro` | 15M | 4 GB (your 3050) | 4 × 512 × 16 | 32K |
+| `small` | 38M | 6 GB | 2 × 512 × 32 | 32K |
+| `base` | 88M | 12 GB | 4 × 512 × 16 | 32K |
+| `large` | 220M | 24 GB | 2 × 512 × 32 | 32K |
 
-OOM ladder, in order: cut `--batch` → cut `--seq-len` → raise `--grad-accum` to keep tokens/step constant → drop to a smaller preset. Nothing else in the recipe needs to change.
+**Every preset advances the same 32K tokens per optimiser step**, so the LR schedule, warmup and "tokens seen" mean the same thing at 2 GB and at 24 GB. A budget with spare room grows the micro-batch (better utilisation) and shrinks accumulation to compensate. `python presets.py` prints the sizing table for any budget.
+
+**If a step still runs out of memory, the trainer rescues itself** instead of dying: it throws away the partial accumulation, halves the micro-batch, doubles accumulation to keep tokens/step constant, and retries the step. If the batch is already 1 it halves the sequence length, and only at `batch=1, seq=64` does it stop with a message telling you to use a smaller preset. The rescue is logged (`oom N` in the TUI, `oom rescues` in the final line) and `--batch/--grad-accum/--seq-len/--preset` always override the automatic sizing.
+
+**The TUI** is on by default when stdout is a terminal:
+
+```bash
+python train.py --data data            # live dashboard
+python train.py --data data --tui off  # plain line-per-log (what a piped run does automatically)
+python tui.py --demo                   # look at the layout without a GPU
+```
+
+It shows step progress with ETA, a loss sparkline, train/val loss, bits-per-byte, perplexity, the LR factor, tokens/s, peak VRAM, tokens seen and the number of OOM rescues. `log.csv` is written either way, and `--tui` is standard library only (no `rich`, no `curses` wheel).
 
 ## When your dataset arrives
 
@@ -244,7 +276,7 @@ Aim for **≥ 10 MB of text** for `micro`. Below ~1 MB the model will memorise a
  "tools":    [{"type": "function", "function": {"name": "bash", "description": "..."}}]}
 ```
 
-`prepare_data.py` reads it with pandas and flattens each trace into one document: a `### Tools` header, then `### System` / `### User` / `### Assistant` / `### Tool (bash)` turns, then one EOS. The tags are ordinary text tokens, so nothing about the model or tokenizer needs to change.
+`prepare_data.py` reads it with pandas and flattens each trace into one document: a `### Tools` header, then `### System` / `### User` / `### Assistant` / `### Tool (bash)` turns, then **one EOS per document** (an encoding batch is not a document boundary — batching never welds traces together, and the count is checkable: the number of EOS tokens in `train.bin` + `val.bin` equals `documents` in `meta.json`). The tags are ordinary text tokens, so nothing about the model or tokenizer needs to change.
 
 ```bash
 pip install pandas huggingface_hub        # hf:// URLs go through fsspec
@@ -277,6 +309,8 @@ Things that matter for this file:
 What to expect: a 15M-parameter model trained for a few hours will produce syntactically plausible tool calls and plausible-looking diffs, and will be wrong most of the time. It will not behave like Fable 5.2; the point of this run is that the loss curve, the BPB and the recipe are real, so you can measure what your changes do.
 
 ## How to read your run
+
+**What the numbers are.** `loss` is the mean cross-entropy over the tokens in the micro-batches since the last log, **plus the z-loss term** (`1e-4 × mean(logsumexp²)`, a regulariser worth ~0.01 at these vocab sizes) — it is not a pure CE number, and it is not comparable to another tokenizer's loss. Grouping is correct: the loss recorded and displayed is the *unscaled* per-micro-batch loss; only the gradient is divided by the accumulation count. The comparable metric is `val_bpb`, printed on every eval: `BPB = val_loss / (bytes_per_token × ln 2)`. *(Older checkpoints of this repo logged one accumulation's share (loss/accum) and wrote `nan` for the train-loss column on eval steps; both are fixed, so a run from before that fix will show a sudden ~10× jump in the printed loss and that is expected.)*
 
 - **Loss going down smoothly, BPB going down with it** → healthy.
 - **Val BPB turns up while train keeps falling** → overfitting; more data, fewer steps, or a smaller preset.

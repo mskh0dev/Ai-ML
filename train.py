@@ -1,11 +1,25 @@
-"""Train the transformer on one consumer GPU (tested shape: RTX 3050 4 GB).
+"""Train the transformer on one GPU, from 2 GB to 24 GB of VRAM.
 
 CUDA is required: train.py has no CPU mode (it exits with an error if no GPU
-is visible). Use `--synthetic` for a smoke test of the launch itself, not as a
-CPU fallback.
+is visible). `--synthetic` is a smoke test of the launch, not a CPU fallback.
 
-  python train.py --preset micro --data data          # your real dataset
-  python train.py --preset micro --synthetic          # smoke test, no data needed
+  python train.py --data data                        # budget from the card
+  python train.py --vram 4 --data data               # pretend the card has 4 GB
+  python train.py --preset small --vram 8 --data data  # manual sizing
+  python train.py --list-gpus                         # what this stack sees
+  python train.py --bench --data data                 # 30 steps, tok/s only
+
+Sizing: `--vram` is the budget (auto = 90% of min(total, free)); the preset is
+chosen from it (tiny 2, nano 3, micro 4, small 6, base 12, large 24 GB) and the
+micro-batch grows with spare room. Every preset advances 32K tokens per step.
+If a step still runs out of memory, the trainer halves the micro-batch and
+doubles accumulation to keep tokens/step constant, then halves the sequence
+length, and only then stops with a message. `--batch/--grad-accum/--seq-len/
+--preset` always win over the budget.
+
+TUI: `--tui auto|on|off` shows a live box with progress, loss sparkline, val
+loss/BPB, tok/s, peak VRAM and ETA. auto = only when stdout is a terminal, so
+a piped run keeps line-per-log output (`log.csv` is written either way).
 
 The recipe is the point. Every default below is a decision that measurably lowers
 validation loss at a fixed compute budget:
@@ -26,27 +40,18 @@ import argparse
 import csv
 import json
 import math
-import os
 import time
 from pathlib import Path
 
 import numpy as np
 import torch
 
-from model import ModelConfig, Muon, Transformer
+import gpu
+import presets
+from model import ModelConfig, Muon, Transformer, require_cuda
+from tui import Dashboard, fmt_time
 
-# ----------------------------------------------------------------------------------
-# Presets, sized to fit 4 GB of VRAM with room for the driver and the desktop.
-# tokens/step = batch * seq_len * grad_accum
-# ----------------------------------------------------------------------------------
-PRESETS = {
-    "nano": dict(dim=256, n_layers=6, n_heads=8, n_kv_heads=2, ffn_hidden=704,
-                 seq_len=512, batch=8, grad_accum=8, lr=0.02, lr_adamw=1e-3),
-    "micro": dict(dim=384, n_layers=8, n_heads=8, n_kv_heads=2, ffn_hidden=1152,
-                  seq_len=512, batch=4, grad_accum=16, lr=0.02, lr_adamw=1e-3),
-    "small": dict(dim=512, n_layers=10, n_heads=8, n_kv_heads=2, ffn_hidden=1408,
-                  seq_len=512, batch=2, grad_accum=32, lr=0.02, lr_adamw=8e-4),
-}
+PRESETS = presets.PRESETS
 
 
 def lr_scale(step: int, warmup: int, max_steps: int, min_ratio: float = 0.1) -> float:
@@ -64,6 +69,19 @@ def get_batch(arr: np.ndarray, batch: int, seq_len: int, device):
     x = np.stack([arr[i:i + seq_len] for i in ix]).astype(np.int64)
     y = np.stack([arr[i + 1:i + 1 + seq_len] for i in ix]).astype(np.int64)
     return torch.from_numpy(x).to(device), torch.from_numpy(y).to(device)
+
+
+def make_val_batches(val_arr: np.ndarray, batch: int, seq_len: int, n: int, device):
+    """Fixed validation batches, deterministic, so evals stay comparable."""
+    if len(val_arr) <= seq_len + 2:
+        return []
+    state = np.random.get_state()
+    np.random.seed(1234)
+    try:
+        count = min(n, max(1, (len(val_arr) - seq_len - 1) // batch))
+        return [get_batch(val_arr, batch, seq_len, device) for _ in range(count)]
+    finally:
+        np.random.set_state(state)
 
 
 # embeddings (token and value), the head, and the 1-row trick gates belong on
@@ -99,9 +117,32 @@ def evaluate(model, val_batches, autocast_ctx):
     return total / max(1, count)
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--preset", choices=PRESETS, default="micro")
+def evaluate_safe(model, val_batches, autocast_ctx):
+    """Evaluate, dropping half the val batches per OOM; None when none fit."""
+    batches = list(val_batches)
+    while batches:
+        try:
+            return evaluate(model, batches, autocast_ctx)
+        except torch.cuda.OutOfMemoryError:
+            torch.cuda.empty_cache()
+            batches = batches[: len(batches) // 2]
+    return None
+
+
+def make_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--preset", choices=["auto", *PRESETS], default="auto",
+                    help="model size; auto picks the largest that fits --vram")
+    ap.add_argument("--vram", default="auto",
+                    help="VRAM budget in GB for the preset/batch sizing, or auto "
+                         "(90%% of min(total, free))")
+    ap.add_argument("--gpu", type=int, default=0, help="CUDA device index (--list-gpus)")
+    ap.add_argument("--list-gpus", action="store_true", help="print the GPUs and exit")
+    ap.add_argument("--bench", action="store_true",
+                    help="run 30 steps and print tokens/s and peak VRAM, save nothing")
+    ap.add_argument("--tui", choices=["auto", "on", "off"], default="auto",
+                    help="live dashboard; auto = on when stdout is a terminal")
     ap.add_argument("--data", default="data", help="folder from prepare_data.py")
     ap.add_argument("--out", default="out")
     ap.add_argument("--synthetic", action="store_true", help="random tokens, no dataset needed")
@@ -127,29 +168,53 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=1337)
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--compile", action="store_true", help="torch.compile (Linux only)")
-    args = ap.parse_args()
+    return ap
 
-    preset = PRESETS[args.preset]
-    torch.manual_seed(args.seed)
-    np.random.seed(args.seed)
+
+def main() -> None:
+    args = make_arg_parser().parse_args()
 
     # GPU only, by design: a CPU run of a real training schedule is not a
     # useful measurement, so refuse instead of pretending it is
-    if not torch.cuda.is_available():
-        raise SystemExit(
-            "[train] CUDA is required: this trainer has no CPU mode.\n"
-            "        check `nvidia-smi`, and install the CUDA wheel if needed:\n"
-            "        pip install torch --index-url https://download.pytorch.org/whl/cu124"
-        )
+    require_cuda("train")
+    if args.list_gpus:
+        for info in gpu.list_gpus():
+            print(info.summary())
+            print(info.detail())
+        return
+
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
     torch.backends.cudnn.benchmark = True
-    device = torch.device("cuda")
-    batch = args.batch or preset["batch"]
-    grad_accum = args.grad_accum or preset["grad_accum"]
-    seq_len = args.seq_len or preset["seq_len"]
+
+    device = gpu.pick_device(args.gpu)
+    info = gpu.describe(args.gpu)
+    budget = gpu.vram_budget(info, args.vram)
+    preset_name = presets.choose(budget) if args.preset == "auto" else args.preset
+    preset = PRESETS[preset_name]
+    sizing = presets.fit(preset_name, budget, seq_len=args.seq_len,
+                         batch=args.batch, grad_accum=args.grad_accum)
+    seq_len, batch, grad_accum = sizing["seq_len"], sizing["batch"], sizing["grad_accum"]
+    tokens_per_step = sizing["tokens_per_step"]
     lr_muon = args.lr if args.lr is not None else preset["lr"]
     lr_adamw = args.lr_adamw if args.lr_adamw is not None else preset["lr_adamw"]
+
+    dtype_tag = gpu.dtype_tag(info, args.dtype)
+    amp_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[dtype_tag]
+    use_scaler = dtype_tag == "fp16"
+    autocast_ctx = torch.autocast(device_type=device.type, dtype=amp_dtype,
+                                  enabled=dtype_tag != "fp32")
+    scaler = torch.amp.GradScaler(device.type, enabled=use_scaler)
+
+    max_steps = 30 if args.bench else args.max_steps
+    eval_every = 0 if args.bench else args.eval_every
+    save_every = 0 if args.bench else args.save_every
+
+    dashboard = Dashboard(mode=args.tui)
+    dashboard.start(f"{preset_name} · {args.out}",
+                    f"{info.summary()} · vram<={budget:.1f} GB · {dtype_tag}")
 
     # ---- data -------------------------------------------------------------------
     if args.synthetic:
@@ -195,26 +260,17 @@ def main() -> None:
         print(f"[train] resuming: {'tricks on' if cfg.tricks else 'plain baseline'} (from checkpoint)")
     model = Transformer(cfg).to(device)
 
-    if args.dtype == "auto":
-        # bf16 on Ampere and newer (the 3050 is sm_86), fp16 + GradScaler before that
-        dtype_tag = "bf16" if torch.cuda.is_bf16_supported() else "fp16"
-    else:
-        dtype_tag = args.dtype
-    amp_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[dtype_tag]
-    use_scaler = dtype_tag == "fp16"
-    autocast_ctx = torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=dtype_tag != "fp32")
-    scaler = torch.amp.GradScaler(device.type, enabled=use_scaler)
-
     if args.compile:
         model = torch.compile(model)
 
-    tokens_per_step = batch * seq_len * grad_accum
     print(f"[train] device={device} dtype={dtype_tag} params={model.n_params()/1e6:.2f}M "
           f"(non-embedding {model.n_params(non_embedding=True)/1e6:.2f}M) "
           f"| tricks={'on' if cfg.tricks else 'off'}")
+    print(f"[train] preset={preset_name} ({presets.describe(preset_name)}) "
+          f"| budget {budget:.1f} GB")
     print(f"[train] batch={batch} x seq={seq_len} x accum={grad_accum} "
-          f"= {tokens_per_step:,} tokens/step, {args.max_steps} steps "
-          f"~ {tokens_per_step * args.max_steps/1e6:.0f}M tokens seen")
+          f"= {tokens_per_step:,} tokens/step, {max_steps} steps "
+          f"~ {tokens_per_step * max_steps/1e6:.0f}M tokens seen")
 
     # ---- optimizers -------------------------------------------------------------
     muon_params, adamw_decay, adamw_no_decay = build_param_groups(model)
@@ -239,34 +295,29 @@ def main() -> None:
         ckpt = resume_ckpt
         raw = model._orig_mod if hasattr(model, "_orig_mod") else model
         raw.load_state_dict(ckpt["model"])
-        for opt, state in zip(optimizers, ckpt["optim"]):
+        for opt, state in zip(optimizers, ckpt["optim"][:len(optimizers)]):
             opt.load_state_dict(state)
         step = ckpt["step"]
         best_val = ckpt.get("best_val", best_val)
         torch.set_rng_state(ckpt["rng"])
         print(f"[train] resumed from step {step} (best val {best_val:.4f})")
 
-    # fixed validation batches so eval numbers are comparable across the whole run
-    eval_rng_state = np.random.get_state()
-    np.random.seed(1234)
-    val_arr_len = len(val_arr)
-    val_batches = []
-    if val_arr_len > seq_len + 2:
-        vb = min(args.eval_batches, max(1, (val_arr_len - seq_len - 1) // batch))
-        for _ in range(vb):
-            val_batches.append(get_batch(val_arr, batch, seq_len, device))
-    np.random.set_state(eval_rng_state)
+    val_batches = make_val_batches(val_arr, batch, seq_len, args.eval_batches, device)
+
+    oom_rescues = 0
+    t_start = time.time()
+    tokens_done = 0
+    step_start = step
+    running = []
+    last = dict(val_loss=None, val_bpb=None, ppl=None)
 
     with open(log_path, "a", newline="") as fh:
         writer = csv.writer(fh)
         if fh.tell() == 0:
             writer.writerow(["step", "train_loss", "val_loss", "val_bpb", "lr_scale", "tokens", "tok_per_s"])
 
-        t_start = time.time()
-        tokens_done = 0
-        running = []
-        for step in range(step, args.max_steps):
-            scale = lr_scale(step, args.warmup, args.max_steps, args.min_lr_ratio)
+        for step in range(step, max_steps):
+            scale = lr_scale(step, args.warmup, max_steps, args.min_lr_ratio)
             # every param group keeps its own base lr, scaled by the same cosine factor
             k = 0
             for opt in optimizers:
@@ -274,45 +325,84 @@ def main() -> None:
                     g["lr"] = base_lrs[k] * scale
                     k += 1
 
-            optimizers_all = optimizers
-            for _ in range(grad_accum):
-                x, y = get_batch(train_arr, batch, seq_len, device)
-                with autocast_ctx:
-                    loss, _ = model(x, y)
-                loss = loss / grad_accum
-                scaler.scale(loss).backward()
-                running.append(loss.item())
-                tokens_done += x.numel()
+            while True:
+                try:
+                    for _ in range(grad_accum):
+                        x, y = get_batch(train_arr, batch, seq_len, device)
+                        with autocast_ctx:
+                            loss, _ = model(x, y)
+                        (loss / grad_accum).backward()
+                        running.append(loss.item())
+                        tokens_done += x.numel()
+                        del x, y, loss
 
-            if args.grad_clip > 0:
-                for opt in optimizers_all:
-                    scaler.unscale_(opt)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-            for opt in optimizers_all:
-                scaler.step(opt)
-            scaler.update()
-            for opt in optimizers_all:
-                opt.zero_grad(set_to_none=True)
+                    if args.grad_clip > 0:
+                        for opt in optimizers:
+                            scaler.unscale_(opt)
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                    for opt in optimizers:
+                        scaler.step(opt)
+                    scaler.update()
+                    for opt in optimizers:
+                        opt.zero_grad(set_to_none=True)
+                    break
+                except torch.cuda.OutOfMemoryError:
+                    # a partial accumulation has partial gradients: throw them away,
+                    # shrink the micro-batch, and keep tokens/step constant
+                    torch.cuda.empty_cache()
+                    for opt in optimizers:
+                        opt.zero_grad(set_to_none=True)
+                    running.clear()
+                    old = (batch, seq_len, grad_accum)
+                    try:
+                        batch, seq_len, grad_accum = presets.shrink(batch, seq_len, tokens_per_step)
+                    except ValueError as exc:
+                        raise SystemExit(
+                            f"[train] {exc} under a {budget:.1f} GB budget: the model does not fit.\n"
+                            f"        use a smaller --preset, or lower --vram so a smaller one is picked")
+                    tokens_per_step = batch * seq_len * grad_accum
+                    oom_rescues += 1
+                    val_batches = make_val_batches(val_arr, batch, seq_len, args.eval_batches, device)
+                    print(f"[train] out of VRAM: batch/seq/accum {old} -> "
+                          f"{(batch, seq_len, grad_accum)}, still {tokens_per_step:,} tokens/step",
+                          flush=True)
 
-            if (step + 1) % args.log_every == 0:
-                dt = time.time() - t_start
-                tps = tokens_done / max(dt, 1e-9)
-                train_loss = sum(running) / max(1, len(running))
+            elapsed = time.time() - t_start
+            tps = tokens_done / max(elapsed, 1e-9)
+            step_loss = sum(running) / max(1, len(running))
+            if running:
                 running.clear()
-                msg = f"step {step+1:>6}/{args.max_steps} | loss {train_loss:.4f} | lr {scale:.3f} | {tps:,.0f} tok/s"
-                if device.type == "cuda":
-                    msg += f" | {torch.cuda.max_memory_allocated()/2**30:.2f} GB peak"
-                    torch.cuda.reset_peak_memory_stats()
-                print(msg, flush=True)
+            peak_gb = torch.cuda.max_memory_allocated() / 2**30
+            done = step + 1 - step_start
+            eta = (max_steps - step - 1) * (elapsed / max(1, done))
 
-            if val_batches and (step + 1) % args.eval_every == 0:
-                val_loss = evaluate(model, val_batches, autocast_ctx)
+            if dashboard.on:
+                dashboard.update(dict(
+                    step=step + 1, max_steps=max_steps, loss=step_loss, lr_scale=scale,
+                    tok_per_s=tps, peak_gb=peak_gb, tokens=tokens_done, eta=eta,
+                    oom_rescues=oom_rescues, **last,
+                ))
+            elif (step + 1) % args.log_every == 0:
+                print(f"step {step+1:>6}/{max_steps} | loss {step_loss:.4f} | lr {scale:.3f} | "
+                      f"{tps:,.0f} tok/s | {peak_gb:.2f} GB peak", flush=True)
+
+            if eval_every and val_batches and (step + 1) % eval_every == 0:
+                val_loss = evaluate_safe(model, val_batches, autocast_ctx)
+                if val_loss is None:
+                    print("  -> skipped eval: the validation batches do not fit in VRAM", flush=True)
+                    continue
                 val_bpb = val_loss / (bpt * math.log(2)) if bpt else float("nan")
-                train_loss = sum(running) / max(1, len(running)) if running else float("nan")
+                last = dict(val_loss=val_loss, val_bpb=val_bpb, ppl=math.exp(val_loss))
                 print(f"  -> val loss {val_loss:.4f} | {val_bpb:.4f} bits/byte | ppl {math.exp(val_loss):.2f}",
                       flush=True)
-                writer.writerow([step + 1, f"{train_loss:.5f}", f"{val_loss:.5f}", f"{val_bpb:.5f}",
-                                 f"{scale:.4f}", tokens_done, int(tokens_done / max(time.time() - t_start, 1e-9))])
+                if dashboard.on:
+                    dashboard.update(dict(
+                        step=step + 1, max_steps=max_steps, loss=step_loss, lr_scale=scale,
+                        tok_per_s=tps, peak_gb=peak_gb, tokens=tokens_done, eta=eta,
+                        oom_rescues=oom_rescues, **last,
+                    ))
+                writer.writerow([step + 1, f"{step_loss:.5f}", f"{val_loss:.5f}", f"{val_bpb:.5f}",
+                                 f"{scale:.4f}", tokens_done, int(tps)])
                 fh.flush()
                 if val_loss < best_val:
                     best_val = val_loss
@@ -320,17 +410,32 @@ def main() -> None:
                     torch.save({"model": raw.state_dict(), "cfg": cfg.__dict__, "step": step + 1,
                                 "val_loss": val_loss, "val_bpb": val_bpb, "meta": {"dtype": "uint16"}},
                                out / "best.pt")
+                    torch.cuda.reset_peak_memory_stats()
 
-            if (step + 1) % args.save_every == 0:
+            if save_every and (step + 1) % save_every == 0:
                 raw = model._orig_mod if hasattr(model, "_orig_mod") else model
                 torch.save({"model": raw.state_dict(), "optim": [o.state_dict() for o in optimizers],
                             "step": step + 1, "best_val": best_val, "cfg": cfg.__dict__,
                             "rng": torch.get_rng_state()}, out / "ckpt.pt")
 
+    dashboard.close()
+
+    elapsed = time.time() - t_start
+    tps = tokens_done / max(elapsed, 1e-9)
+    if args.bench:
+        peak_gb = torch.cuda.max_memory_allocated() / 2**30
+        print(f"[bench] {tps:,.0f} tok/s over {tokens_done:,} tokens in {fmt_time(elapsed)} | "
+              f"{peak_gb:.2f} GB peak | batch {batch} x seq {seq_len} x accum {grad_accum} | "
+              f"oom rescues {oom_rescues}")
+        print(f"[bench] preset={preset_name} {presets.describe(preset_name)} "
+              f"| budget {budget:.1f} GB of {info.total_gb:.1f} GB")
+        return
+
     raw = model._orig_mod if hasattr(model, "_orig_mod") else model
-    torch.save({"model": raw.state_dict(), "cfg": cfg.__dict__, "step": args.max_steps,
+    torch.save({"model": raw.state_dict(), "cfg": cfg.__dict__, "step": max_steps,
                 "val_loss": best_val, "meta": {"dtype": "uint16"}}, out / "final.pt")
-    print(f"[train] done. checkpoints in {out}/best.pt, {out}/final.pt")
+    print(f"[train] {tps:,.0f} tok/s average | oom rescues {oom_rescues} "
+          f"| checkpoints in {out}/best.pt, {out}/final.pt")
     print(f"[train] sample: python sample.py --ckpt {out}/best.pt --prompt \"Once upon a time\"")
 
 
