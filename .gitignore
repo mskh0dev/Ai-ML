@@ -221,3 +221,12 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# training artifacts
+data/
+corpus/
+out/
+out_*/
+*.bin
+*.pt
+.venv/
