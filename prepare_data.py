@@ -147,6 +147,25 @@ def iter_records(path: str, chunksize: int):
             yield rec
 
 
+def iter_text_blocks(path, chunk_chars: int = 1 << 20):
+    """Yield blank-line separated blocks without loading the whole file.
+
+    Exactly `open(path).read().split("\\n\\n")`, including the empty pieces a
+    run of blank lines produces -- but one chunk at a time, so a 1 GB .txt does
+    not have to fit in RAM before the documents can be encoded.
+    """
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        pending = ""
+        while True:
+            chunk = fh.read(chunk_chars)
+            if not chunk:
+                break
+            parts = (pending + chunk).split("\n\n")
+            pending = parts.pop()
+            yield from parts
+    yield pending
+
+
 def iter_docs(files, args):
     """Yield documents one at a time so nothing large is held in memory."""
     for path in files:
@@ -164,11 +183,9 @@ def iter_docs(files, args):
                 if len(doc.strip()) >= args.min_chars:
                     yield doc
         else:
-            with open(name, "r", encoding="utf-8", errors="replace") as fh:
-                text = fh.read()
             # blank-line separated blocks become document boundaries, so the model
             # sees a clean end-of-document signal instead of one giant blob
-            for doc in text.split("\n\n"):
+            for doc in iter_text_blocks(name):
                 if len(doc.strip()) >= args.min_chars or (doc.strip() and args.min_chars == 0):
                     yield doc
 
@@ -252,7 +269,9 @@ def main() -> None:
         return [list(d.encode("utf-8", errors="replace")) for d in batch]
 
     # ---- encode -------------------------------------------------------------
-    every = max(2, int(round(1.0 / max(args.val_frac, 1e-6))))
+    # `--val-frac 0` means "train on everything": the first document must not
+    # become a one-document validation split just because 0 % every == 0
+    every = None if args.val_frac <= 0 else max(2, int(round(1.0 / args.val_frac)))
     stats = {"train": [0, 0], "val": [0, 0]}  # [tokens, bytes]
     handles = {"train": open(out / "train.bin", "wb"), "val": open(out / "val.bin", "wb")}
     batch, batch_bytes, idx = [], 0, 0
@@ -276,7 +295,7 @@ def main() -> None:
     cur_split = None
     try:
         for doc in docs:
-            split = "val" if idx % every == 0 else "train"
+            split = "val" if every and idx % every == 0 else "train"
             # a batch is encoded in one go, so it must never straddle the split boundary
             if split != cur_split and batch:
                 flush(batch, cur_split)

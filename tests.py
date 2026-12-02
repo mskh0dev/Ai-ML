@@ -230,6 +230,41 @@ def test_muon_step_runs():
 # ----------------------------------------------------------------------------------
 # data pipeline
 # ----------------------------------------------------------------------------------
+def test_text_streaming_matches_split():
+    import prepare_data
+
+    tmp = Path(tempfile.mkdtemp())
+    try:
+        text = "alpha\n\n\n\nbeta\r\n\r\n gamma \n\n\n"
+        path = tmp / "t.txt"
+        path.write_text(text, newline="")
+        # the reference behaviour is text-mode read().split(): text mode
+        # translates \r\n, so the raw string is not the right expectation
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            expected = fh.read().split("\n\n")
+        for chunk in (1, 2, 3, 1 << 20):
+            assert list(prepare_data.iter_text_blocks(path, chunk_chars=chunk)) == expected
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_data_pipeline_without_validation():
+    tmp = Path(tempfile.mkdtemp())
+    try:
+        docs = [f"Doc {i} is long enough for the filter." for i in range(5)]
+        (tmp / "c.txt").write_text("\n\n".join(docs))
+        out = tmp / "data"
+        result = run("prepare_data.py", "--input", str(tmp / "c.txt"), "--out", str(out),
+                     "--tokenizer", "bytes", "--min-chars", "5", "--val-frac", "0")
+        assert result.returncode == 0, result.stderr
+        meta = json.loads((out / "meta.json").read_text())
+        assert meta["documents"] == 5, meta
+        assert meta["val_tokens"] == 0, meta
+        assert "no validation tokens" in result.stdout, result.stdout
+    finally:
+        shutil.rmtree(tmp)
+
+
 def test_data_pipeline_eos_per_document():
     tmp = Path(tempfile.mkdtemp())
     try:
